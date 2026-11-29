@@ -15,6 +15,11 @@
   registering the app's plugins in the windows created this way.
 - The example app opens a docked second window.
 
+### Fixed
+- **macOS:** `startDrag()` no longer makes the window jump when it is called
+  after the mouse-down event has passed, which is the normal case from a
+  Flutter gesture callback such as `onPanStart`.
+
 ### Notes
 - No existing API changed. On Windows and Linux `windows.isSupported` is
   false, the new methods fail with `UnsupportedError`, and nothing touches a

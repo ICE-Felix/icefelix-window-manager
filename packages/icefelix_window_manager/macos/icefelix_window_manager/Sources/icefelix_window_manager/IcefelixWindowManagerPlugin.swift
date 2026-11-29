@@ -478,7 +478,10 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
       w.performDrag(with: evt)
       return
     }
-    let loc = NSEvent.mouseLocation
+    // `mouseEvent(with:location:)` takes a point in the window's own
+    // coordinates, while `NSEvent.mouseLocation` is in screen coordinates.
+    // Passing the screen point made the window jump when the drag started.
+    let loc = w.convertPoint(fromScreen: NSEvent.mouseLocation)
     if let evt = NSEvent.mouseEvent(
       with: .leftMouseDown,
       location: loc,
