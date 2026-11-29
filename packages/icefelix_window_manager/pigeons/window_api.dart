@@ -156,7 +156,8 @@ enum DisplayServerRaw { x11, wayland }
   PigeonOptions(
     dartOut: 'lib/src/messages.g.dart',
     dartOptions: DartOptions(),
-    swiftOut: 'macos/Classes/Messages.g.swift',
+    swiftOut:
+        'macos/icefelix_window_manager/Sources/icefelix_window_manager/Messages.g.swift',
     swiftOptions: SwiftOptions(),
     cppHeaderOut: 'windows/messages.g.h',
     cppSourceOut: 'windows/messages.g.cpp',

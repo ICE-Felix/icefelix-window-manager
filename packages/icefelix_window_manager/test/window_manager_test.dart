@@ -1,6 +1,9 @@
 // Copyright 2026 icefelix.com. BSD-3-Clause.
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:icefelix_window_manager/icefelix_window_manager.dart';
 import 'package:icefelix_window_manager/src/messages.g.dart';
@@ -28,6 +31,16 @@ DisplayRaw _sampleDisplayRaw() => DisplayRaw(
       workArea: RectRaw(x: 0, y: 0, width: 1920, height: 1040),
       scaleFactor: 1.0,
       isPrimary: true,
+      refreshRate: 60,
+    );
+
+DisplayRaw _secondDisplayRaw() => DisplayRaw(
+      id: 'm2',
+      name: 'Second Mock Display',
+      bounds: RectRaw(x: 1920, y: 0, width: 2560, height: 1440),
+      workArea: RectRaw(x: 1920, y: 0, width: 2560, height: 1400),
+      scaleFactor: 1.0,
+      isPrimary: false,
       refreshRate: 60,
     );
 
@@ -77,16 +90,10 @@ void main() {
     mock = MockWindowManagerPlatform();
     WindowManagerPlatform.instance = mock;
     WindowManager.resetForTesting();
+    when(mock.listDisplays).thenAnswer((_) async => [_sampleDisplayRaw()]);
   });
 
   group('WindowManager singleton', () {
-    test('instance is a singleton', () {
-      expect(
-        identical(WindowManager.instance, WindowManager.instance),
-        isTrue,
-      );
-    });
-
     test('snapshot.value access pre-init throws StateError', () {
       expect(
         () => WindowManager.instance.snapshot.value,
@@ -216,7 +223,7 @@ void main() {
       expect(WindowManager.instance.platform.displayServer, isNull);
     });
 
-    test('snapshot notifies listeners on change (basic sanity)', () async {
+    test('snapshot notifies listeners on change', () async {
       when(mock.ensureInitialized).thenAnswer(
         (_) async => _sampleSnapshotRaw(),
       );
@@ -226,13 +233,21 @@ void main() {
 
       await WindowManager.instance.ensureInitialized();
 
-      // Just verify the snapshot ValueListenable interface is functional.
-      var listenerCalls = 0;
-      void listener() => listenerCalls++;
+      final seenTitles = <String>[];
+      void listener() =>
+          seenTitles.add(WindowManager.instance.snapshot.value.title);
       WindowManager.instance.snapshot.addListener(listener);
-      // No event yet — listener not called.
-      expect(listenerCalls, 0);
+
+      final changed = _sampleSnapshotRaw();
+      changed.title = 'Renamed';
+      WindowManager.instance.debugSimulateSnapshotChange(changed);
+
+      expect(seenTitles, ['Renamed']);
+
+      // A removed listener is no longer notified.
       WindowManager.instance.snapshot.removeListener(listener);
+      WindowManager.instance.debugSimulateSnapshotChange(_sampleSnapshotRaw());
+      expect(seenTitles, ['Renamed']);
     });
   });
 
@@ -259,6 +274,16 @@ void main() {
       when(() => mock.setMinSize(null)).thenAnswer((_) async {});
       await WindowManager.instance.setMinSize(null);
       verify(() => mock.setMinSize(null)).called(1);
+    });
+
+    test('setMaxSize maps an infinite extent to a large finite bound',
+        () async {
+      when(() => mock.setMaxSize(any())).thenAnswer((_) async {});
+      await WindowManager.instance.setMaxSize(const Size(800, double.infinity));
+      final sizeMatcher = isA<SizeRaw>()
+          .having((s) => s.width, 'width', 800)
+          .having((s) => s.height, 'height', 10000000);
+      verify(() => mock.setMaxSize(any(that: sizeMatcher))).called(1);
     });
 
     test('setMaxSize with non-null delegates', () async {
@@ -294,6 +319,47 @@ void main() {
         display: const DisplayId('m2'),
       );
       verify(() => mock.setBounds(any(), 'm2')).called(1);
+    });
+
+    test('setBounds with display offsets position by that display origin',
+        () async {
+      when(mock.listDisplays).thenAnswer(
+        (_) async => [_sampleDisplayRaw(), _secondDisplayRaw()],
+      );
+      when(() => mock.setBounds(any(), any())).thenAnswer((_) async {});
+
+      await WindowManager.instance.setBounds(
+        const WindowBounds(position: Offset(10, 20), size: Size(800, 600)),
+        display: const DisplayId('m2'),
+      );
+
+      // The position is already global, so no display id is forwarded.
+      final sent = verify(() => mock.setBounds(captureAny(), null))
+          .captured
+          .single as WindowBoundsRaw;
+      expect(sent.position!.dx, 1930);
+      expect(sent.position!.dy, 20);
+      expect(sent.size.width, 800);
+      expect(sent.size.height, 600);
+    });
+
+    test('setBounds with unknown display throws display_not_found', () async {
+      when(mock.listDisplays).thenAnswer(
+        (_) async => [_sampleDisplayRaw(), _secondDisplayRaw()],
+      );
+      when(() => mock.setBounds(any(), any())).thenAnswer((_) async {});
+
+      await expectLater(
+        WindowManager.instance.setBounds(
+          const WindowBounds(position: Offset(10, 20), size: Size(800, 600)),
+          display: const DisplayId('missing'),
+        ),
+        throwsA(
+          isA<PlatformException>()
+              .having((e) => e.code, 'code', 'display_not_found'),
+        ),
+      );
+      verifyNever(() => mock.setBounds(any(), any()));
     });
 
     test('setBounds with null position passes null in WindowBoundsRaw',
@@ -505,6 +571,111 @@ void main() {
     });
   });
 
+  group('WindowManager argument validation', () {
+    const nan = double.nan;
+    const inf = double.infinity;
+
+    setUp(() async {
+      when(mock.ensureInitialized)
+          .thenAnswer((_) async => _sampleSnapshotRaw());
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'macos', isSandboxed: false),
+      );
+      await WindowManager.instance.ensureInitialized();
+      clearInteractions(mock);
+    });
+
+    void expectAllRejected(Map<String, Future<void> Function()> calls) {
+      for (final entry in calls.entries) {
+        expect(entry.value, throwsArgumentError, reason: entry.key);
+      }
+      verifyZeroInteractions(mock);
+    }
+
+    test('NaN values throw ArgumentError before reaching the platform', () {
+      final wm = WindowManager.instance;
+      expectAllRejected({
+        'setBounds position': () => wm.setBounds(
+              const WindowBounds(position: Offset(nan, 0), size: Size(1, 1)),
+            ),
+        'setBounds size': () =>
+            wm.setBounds(const WindowBounds(size: Size(nan, 600))),
+        'setSize': () => wm.setSize(const Size(800, nan)),
+        'setMinSize': () => wm.setMinSize(const Size(nan, 100)),
+        'setMaxSize': () => wm.setMaxSize(const Size(100, nan)),
+        'setPosition': () => wm.setPosition(const Offset(0, nan)),
+        'setOpacity': () => wm.setOpacity(nan),
+        'setShape': () => wm.setShape(
+              const [Offset.zero, Offset(nan, 10), Offset(10, 10)],
+            ),
+      });
+    });
+
+    test('infinite values throw ArgumentError before reaching the platform',
+        () {
+      final wm = WindowManager.instance;
+      expectAllRejected({
+        'setBounds position': () => wm.setBounds(
+              const WindowBounds(position: Offset(0, -inf), size: Size(1, 1)),
+            ),
+        'setBounds size': () =>
+            wm.setBounds(const WindowBounds(size: Size(800, inf))),
+        'setSize': () => wm.setSize(const Size(inf, 600)),
+        'setMinSize': () => wm.setMinSize(const Size(100, inf)),
+        'setPosition': () => wm.setPosition(const Offset(-inf, 0)),
+        'setOpacity': () => wm.setOpacity(inf),
+        'setShape': () => wm.setShape(
+              const [Offset.zero, Offset(10, inf), Offset(10, 10)],
+            ),
+      });
+    });
+
+    test(
+        'negative width or height throws ArgumentError before reaching the '
+        'platform', () {
+      final wm = WindowManager.instance;
+      expectAllRejected({
+        'setBounds width': () =>
+            wm.setBounds(const WindowBounds(size: Size(-1, 600))),
+        'setBounds height': () =>
+            wm.setBounds(const WindowBounds(size: Size(800, -1))),
+        'setSize': () => wm.setSize(const Size(800, -1)),
+        'setMinSize': () => wm.setMinSize(const Size(-1, 100)),
+        'setMaxSize': () => wm.setMaxSize(const Size(100, -0.5)),
+      });
+    });
+
+    test(
+        'zero sizes, negative positions and out-of-range opacity still reach '
+        'the platform', () async {
+      when(() => mock.setSize(any())).thenAnswer((_) async {});
+      when(() => mock.setPosition(any())).thenAnswer((_) async {});
+      when(() => mock.setOpacity(any())).thenAnswer((_) async {});
+      when(() => mock.setShape(any())).thenAnswer((_) async {});
+
+      await WindowManager.instance.setSize(Size.zero);
+      await WindowManager.instance.setPosition(const Offset(-1920, -200));
+      await WindowManager.instance.setOpacity(1.5);
+      await WindowManager.instance.setOpacity(-0.2);
+      await WindowManager.instance.setShape(
+        const [Offset(-5, 0), Offset(10, 0), Offset(10, 10)],
+      );
+
+      final size =
+          verify(() => mock.setSize(captureAny())).captured.single as SizeRaw;
+      expect([size.width, size.height], [0, 0]);
+      final position = verify(() => mock.setPosition(captureAny()))
+          .captured
+          .single as OffsetRaw;
+      expect([position.dx, position.dy], [-1920, -200]);
+      verify(() => mock.setOpacity(1.5)).called(1);
+      verify(() => mock.setOpacity(-0.2)).called(1);
+      final shape = verify(() => mock.setShape(captureAny())).captured.single
+          as List<OffsetRaw>;
+      expect(shape.first.dx, -5);
+    });
+  });
+
   group('WindowManager FlutterApi wiring (W1.1 patch C1)', () {
     test('ensureInitialized calls registerFlutterApi with adapter', () async {
       when(mock.ensureInitialized)
@@ -539,6 +710,129 @@ void main() {
       newSnap.title = 'Updated by adapter';
       capturedAdapter!.onSnapshotChanged(newSnap);
       expect(WindowManager.instance.snapshot.value.title, 'Updated by adapter');
+    });
+
+    test(
+        'snapshot pushed by native during ensureInitialized is not '
+        'overwritten by the older initial snapshot', () async {
+      final platformInfo = Completer<PlatformInfoRaw>();
+      when(mock.ensureInitialized)
+          .thenAnswer((_) async => _sampleSnapshotRaw());
+      when(mock.getPlatformInfo).thenAnswer((_) => platformInfo.future);
+      WindowFlutterApi? capturedAdapter;
+      when(() => mock.registerFlutterApi(any())).thenAnswer((invocation) {
+        capturedAdapter = invocation.positionalArguments[0] as WindowFlutterApi;
+      });
+
+      final init = WindowManager.instance.ensureInitialized();
+      await pumpEventQueue();
+      // The initial snapshot ('Test App') has been received and init is now
+      // parked on the second platform call.
+      verify(mock.getPlatformInfo).called(1);
+
+      final newer = _sampleSnapshotRaw();
+      newer.title = 'Newer from native';
+      capturedAdapter!.onSnapshotChanged(newer);
+
+      platformInfo.complete(
+        PlatformInfoRaw(target: 'macos', isSandboxed: false),
+      );
+      await init;
+
+      expect(WindowManager.instance.snapshot.value.title, 'Newer from native');
+    });
+
+    test(
+        'overlapping ensureInitialized calls: the second throws StateError '
+        'and the platform is initialized once', () async {
+      final initialSnapshot = Completer<WindowSnapshotRaw>();
+      when(mock.ensureInitialized).thenAnswer((_) => initialSnapshot.future);
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'macos', isSandboxed: false),
+      );
+
+      final first = WindowManager.instance.ensureInitialized();
+      await expectLater(
+        WindowManager.instance.ensureInitialized(),
+        throwsA(isA<StateError>()),
+      );
+
+      initialSnapshot.complete(_sampleSnapshotRaw());
+      await first;
+
+      verify(mock.ensureInitialized).called(1);
+      expect(WindowManager.instance.snapshot.value.title, 'Test App');
+    });
+
+    test('ensureInitialized can be retried after a failed attempt', () async {
+      when(mock.ensureInitialized)
+          .thenAnswer((_) async => _sampleSnapshotRaw());
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'android', isSandboxed: false),
+      );
+      await expectLater(
+        WindowManager.instance.ensureInitialized(),
+        throwsA(isA<UnsupportedError>()),
+      );
+
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'linux', isSandboxed: false),
+      );
+      await WindowManager.instance.ensureInitialized();
+
+      expect(WindowManager.instance.platform.target, TargetPlatform.linux);
+    });
+
+    test(
+        'adapter onCloseRequest returns false synchronously when a listener '
+        'calls preventDefault', () async {
+      when(mock.ensureInitialized)
+          .thenAnswer((_) async => _sampleSnapshotRaw());
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'macos', isSandboxed: false),
+      );
+      WindowFlutterApi? capturedAdapter;
+      when(() => mock.registerFlutterApi(any())).thenAnswer((invocation) {
+        capturedAdapter = invocation.positionalArguments[0] as WindowFlutterApi;
+      });
+      await WindowManager.instance.ensureInitialized();
+
+      final sub = WindowManager.instance.events.listen((event) {
+        if (event is WindowCloseRequestEvent) event.preventDefault();
+      });
+
+      // No await between the call and the assertion: this is the value the
+      // native side receives.
+      final allowClose = capturedAdapter!.onCloseRequest();
+      expect(allowClose, isFalse);
+
+      await sub.cancel();
+    });
+
+    test(
+        'adapter onCloseRequest returns true synchronously when no listener '
+        'calls preventDefault', () async {
+      when(mock.ensureInitialized)
+          .thenAnswer((_) async => _sampleSnapshotRaw());
+      when(mock.getPlatformInfo).thenAnswer(
+        (_) async => PlatformInfoRaw(target: 'macos', isSandboxed: false),
+      );
+      WindowFlutterApi? capturedAdapter;
+      when(() => mock.registerFlutterApi(any())).thenAnswer((invocation) {
+        capturedAdapter = invocation.positionalArguments[0] as WindowFlutterApi;
+      });
+      await WindowManager.instance.ensureInitialized();
+
+      var closeRequests = 0;
+      final sub = WindowManager.instance.events.listen((event) {
+        if (event is WindowCloseRequestEvent) closeRequests++;
+      });
+
+      final allowClose = capturedAdapter!.onCloseRequest();
+      expect(allowClose, isTrue);
+      expect(closeRequests, 1);
+
+      await sub.cancel();
     });
   });
 }

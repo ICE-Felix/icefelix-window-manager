@@ -40,7 +40,8 @@ void main() {
     debugPrint('  state:     ${s.state}');
     debugPrint('  title:     "${s.title}"');
     debugPrint('  focused:   ${s.isFocused}');
-    debugPrint('  display:   ${s.currentDisplay.name} (${s.currentDisplay.scaleFactor}x, primary=${s.currentDisplay.isPrimary})');
+    debugPrint(
+        '  display:   ${s.currentDisplay.name} (${s.currentDisplay.scaleFactor}x, primary=${s.currentDisplay.isPrimary})');
     debugPrint('  ✅ snapshot initialized');
     debugPrint('');
 
@@ -49,7 +50,8 @@ void main() {
     debugPrint('DISPLAYS');
     debugPrint('  count:     ${displays.length}');
     for (final d in displays) {
-      debugPrint('  - ${d.name}: ${d.bounds.width}x${d.bounds.height} @ ${d.scaleFactor}x, primary=${d.isPrimary}');
+      debugPrint(
+          '  - ${d.name}: ${d.bounds.width}x${d.bounds.height} @ ${d.scaleFactor}x, primary=${d.isPrimary}');
     }
     expect(displays.length, greaterThanOrEqualTo(1));
     debugPrint('  ✅ displays enumerated');
@@ -61,22 +63,26 @@ void main() {
     await wm.setAlwaysOnTop(true);
     await wm.refreshSnapshot();
     s = wm.snapshot.value;
-    debugPrint('  alwaysOnTop=true:  ${s.alwaysOnTop == true ? "✅" : "❌"} (got ${s.alwaysOnTop})');
+    debugPrint(
+        '  alwaysOnTop=true:  ${s.alwaysOnTop == true ? "✅" : "❌"} (got ${s.alwaysOnTop})');
 
     await wm.setAlwaysOnTop(false);
     await wm.refreshSnapshot();
     s = wm.snapshot.value;
-    debugPrint('  alwaysOnTop=false: ${s.alwaysOnTop == false ? "✅" : "❌"} (got ${s.alwaysOnTop})');
+    debugPrint(
+        '  alwaysOnTop=false: ${s.alwaysOnTop == false ? "✅" : "❌"} (got ${s.alwaysOnTop})');
 
     await wm.setPreventClose(true);
     await wm.refreshSnapshot();
     s = wm.snapshot.value;
-    debugPrint('  preventClose=true: ${s.preventClose == true ? "✅" : "❌"} (got ${s.preventClose})');
+    debugPrint(
+        '  preventClose=true: ${s.preventClose == true ? "✅" : "❌"} (got ${s.preventClose})');
 
     await wm.setPreventClose(false);
     await wm.refreshSnapshot();
     s = wm.snapshot.value;
-    debugPrint('  preventClose=false: ${s.preventClose == false ? "✅" : "❌"} (got ${s.preventClose})');
+    debugPrint(
+        '  preventClose=false: ${s.preventClose == false ? "✅" : "❌"} (got ${s.preventClose})');
     debugPrint('');
 
     // ── Detect real window ──
@@ -87,7 +93,8 @@ void main() {
     debugPrint('WINDOW DETECTION');
     debugPrint('  hasRealWindow: $hasWindow');
     if (!hasWindow) {
-      debugPrint('  ⚠️  No real GtkWindow (flutter test headless). GTK-dependent tests skip.');
+      debugPrint(
+          '  ⚠️  No real GtkWindow (flutter test headless). GTK-dependent tests skip.');
     }
     debugPrint('');
 
@@ -97,7 +104,8 @@ void main() {
       await wm.setTitle('Smoke Test Title');
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setTitle("Smoke Test Title"): ${s.title == "Smoke Test Title" ? "✅" : "❌"} (got "${s.title}")');
+      debugPrint(
+          '  setTitle("Smoke Test Title"): ${s.title == "Smoke Test Title" ? "✅" : "❌"} (got "${s.title}")');
       debugPrint('');
 
       // ── Size ──
@@ -106,7 +114,8 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setSize(1024,768): ${s.bounds.size.width == 1024 && s.bounds.size.height == 768 ? "✅" : "❌"} (got ${s.bounds.size})');
+      debugPrint(
+          '  setSize(1024,768): ${s.bounds.size.width == 1024 && s.bounds.size.height == 768 ? "✅" : "❌"} (got ${s.bounds.size})');
 
       await wm.setMinSize(const Size(400, 300));
       await wm.refreshSnapshot();
@@ -127,9 +136,11 @@ void main() {
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
       if (p.displayServer == DisplayServer.x11) {
-        debugPrint('  setPosition(100,100) [X11]: ${s.bounds.position != null ? "✅" : "❌"} (got ${s.bounds.position})');
+        debugPrint(
+            '  setPosition(100,100) [X11]: ${s.bounds.position != null ? "✅" : "❌"} (got ${s.bounds.position})');
       } else {
-        debugPrint('  setPosition(100,100) [Wayland]: position=${s.bounds.position} (expected null, no-op)');
+        debugPrint(
+            '  setPosition(100,100) [Wayland]: position=${s.bounds.position} (expected null, no-op)');
       }
       debugPrint('');
 
@@ -139,25 +150,29 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  maximize(): ${s.state == WindowState.maximized ? "✅" : "❌"} (got ${s.state})');
+      debugPrint(
+          '  maximize(): ${s.state == WindowState.maximized ? "✅" : "❌"} (got ${s.state})');
 
       await wm.unmaximize();
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  unmaximize(): ${s.state == WindowState.normal ? "✅" : "❌"} (got ${s.state})');
+      debugPrint(
+          '  unmaximize(): ${s.state == WindowState.normal ? "✅" : "❌"} (got ${s.state})');
 
       await wm.fullscreen();
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  fullscreen(): ${s.state == WindowState.fullscreen ? "✅" : "❌"} (got ${s.state})');
+      debugPrint(
+          '  fullscreen(): ${s.state == WindowState.fullscreen ? "✅" : "❌"} (got ${s.state})');
 
       await wm.exitFullscreen();
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  exitFullscreen(): ${s.state == WindowState.normal ? "✅" : "❌"} (got ${s.state})');
+      debugPrint(
+          '  exitFullscreen(): ${s.state == WindowState.normal ? "✅" : "❌"} (got ${s.state})');
       debugPrint('');
 
       // ── Resizable / Closable / Frameless ──
@@ -165,25 +180,29 @@ void main() {
       await wm.setResizable(false);
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setResizable(false): ${s.resizable == false ? "✅" : "❌"} (got ${s.resizable})');
+      debugPrint(
+          '  setResizable(false): ${s.resizable == false ? "✅" : "❌"} (got ${s.resizable})');
       await wm.setResizable(true);
 
       await wm.setClosable(false);
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setClosable(false): ${s.closable == false ? "✅" : "❌"} (got ${s.closable})');
+      debugPrint(
+          '  setClosable(false): ${s.closable == false ? "✅" : "❌"} (got ${s.closable})');
       await wm.setClosable(true);
 
       await wm.setFrameless(true);
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setFrameless(true): ${s.frameless == true ? "✅" : "❌"} (got ${s.frameless})');
+      debugPrint(
+          '  setFrameless(true): ${s.frameless == true ? "✅" : "❌"} (got ${s.frameless})');
       await wm.setFrameless(false);
 
       await wm.setOpacity(0.5);
       await wm.refreshSnapshot();
       s = wm.snapshot.value;
-      debugPrint('  setOpacity(0.5): ${(s.opacity - 0.5).abs() < 0.01 ? "✅" : "❌"} (got ${s.opacity})');
+      debugPrint(
+          '  setOpacity(0.5): ${(s.opacity - 0.5).abs() < 0.01 ? "✅" : "❌"} (got ${s.opacity})');
       await wm.setOpacity(1.0);
       debugPrint('');
     }
@@ -201,7 +220,8 @@ void main() {
     final allowed = await wm.debugSimulateCloseRequest();
     await sub.cancel();
     await wm.setPreventClose(false);
-    debugPrint('  debugSimulateCloseRequest: ${!allowed && gotEvent ? "✅" : "❌"} (allowed=$allowed, gotEvent=$gotEvent)');
+    debugPrint(
+        '  debugSimulateCloseRequest: ${!allowed && gotEvent ? "✅" : "❌"} (allowed=$allowed, gotEvent=$gotEvent)');
     debugPrint('');
 
     // ── Summary ──
