@@ -59,6 +59,16 @@ class WindowGroup {
   late final StreamController<WindowMessage> _messages =
       StreamController<WindowMessage>.broadcast(onListen: _flushBacklog);
 
+  /// Messages held for a window that has no [messages] listener; the oldest
+  /// are dropped beyond this.
+  @visibleForTesting
+  static const int maxBacklog = 1000;
+
+  /// Largest window dimension and coordinate [create] accepts.
+  static const double _maxDimension = 100000;
+  static const double _maxCoordinate = 10000000;
+
+  bool _handlerInstalled = false;
   WindowId? _current;
   String? _arguments;
   bool _supported = false;
@@ -87,8 +97,8 @@ class WindowGroup {
 
   /// Messages sent to this window by other windows. **Broadcast stream.**
   ///
-  /// Messages that arrive before the first listener subscribes are kept and
-  /// delivered to that first listener.
+  /// Messages that arrive while nothing is listening are kept (the most
+  /// recent 1000) and delivered to the next listener.
   Stream<WindowMessage> get messages => _messages.stream;
 
   /// Emits the ids of all open windows whenever a window opens or closes.
@@ -109,11 +119,14 @@ class WindowGroup {
   /// [bounds] uses the same coordinates as `WindowManager.setBounds`: the
   /// size is the window frame size and the position is in global virtual
   /// desktop coordinates. Without a position the window is centered; without
-  /// [bounds] it also gets a default size.
+  /// [bounds] it also gets a default size. macOS may move a window that would
+  /// otherwise sit under the menu bar or off screen, so read the new window's
+  /// own snapshot if the exact position matters.
   ///
-  /// With [visible] false the window stays hidden until its own code calls
-  /// `WindowManager.instance.show()`, which avoids showing a default-looking
-  /// window before it has styled itself (for example as frameless).
+  /// The window appears once its Dart side is running. With [visible] false
+  /// it stays hidden until its own code calls `WindowManager.instance.show()`,
+  /// which avoids showing a default-looking window before it has styled
+  /// itself (for example as frameless).
   ///
   /// Each window costs one additional Flutter engine. Plugins other than this
   /// one are available in the new window only if the host app registers them
@@ -122,7 +135,8 @@ class WindowGroup {
   /// Throws a [PlatformException] with code `window_start_failed` if the
   /// window's Dart side does not start in time (for example because
   /// [entrypoint] does not exist), and [ArgumentError] if [entrypoint] is
-  /// empty or [bounds] holds a NaN, infinite or negative value.
+  /// empty, a size is not between 1 and 100000, or a coordinate is NaN or
+  /// beyond ±10000000.
   /// Throws [UnsupportedError] where [isSupported] is false.
   Future<WindowId> create({
     required String entrypoint,
@@ -136,12 +150,12 @@ class WindowGroup {
     final position = bounds?.position;
     final size = bounds?.size;
     if (position != null) {
-      _checkFinite(position.dx, 'bounds.position.dx');
-      _checkFinite(position.dy, 'bounds.position.dy');
+      _checkRange(position.dx, 'bounds.position.dx', -_maxCoordinate);
+      _checkRange(position.dy, 'bounds.position.dy', -_maxCoordinate);
     }
     if (size != null) {
-      _checkFinite(size.width, 'bounds.size.width', nonNegative: true);
-      _checkFinite(size.height, 'bounds.size.height', nonNegative: true);
+      _checkRange(size.width, 'bounds.size.width', 1, _maxDimension);
+      _checkRange(size.height, 'bounds.size.height', 1, _maxDimension);
     }
     final id = await _invoke<int>('create', <String, Object?>{
       'entrypoint': entrypoint,
@@ -162,6 +176,9 @@ class WindowGroup {
     return _toIds(ids ?? const <int>[]);
   }
 
+  /// Completes when the request has been made, not when the window is gone;
+  /// listen to [changes] for that.
+  ///
   /// Asks window [id] to close, exactly as if that window had called
   /// `WindowManager.instance.close()`: a window that set `preventClose` gets
   /// a close request it may refuse.
@@ -189,7 +206,12 @@ class WindowGroup {
   ///
   /// A window is docked to at most one other window; attaching it again moves
   /// it to the new one. A docked window stays in front of the window it is
-  /// docked to. Closing either window ends the docking.
+  /// docked to, and is hidden and minimized together with it. Closing either
+  /// window ends the docking.
+  ///
+  /// Docking takes effect while both windows are visible. A hidden window can
+  /// be attached and stays hidden; it starts following once it is shown, and
+  /// keeps its docking across later `hide()` / `show()` calls.
   ///
   /// Throws a [PlatformException] with code `window_not_found` if [child] is
   /// not open, or `invalid_argument` if [child] is this window or one this
@@ -211,7 +233,16 @@ class WindowGroup {
   /// Called by `WindowManager.ensureInitialized`.
   @internal
   Future<void> initialize() async {
+    if (defaultTargetPlatform != TargetPlatform.macOS || kIsWeb) {
+      // No native multi-window implementation: stay a single window without
+      // touching the platform channel at all.
+      _current = _fallbackId;
+      _arguments = null;
+      _supported = false;
+      return;
+    }
     _channel.setMethodCallHandler(_handleCall);
+    _handlerInstalled = true;
     try {
       final context =
           await _channel.invokeMapMethod<String, Object?>('getContext');
@@ -228,7 +259,10 @@ class WindowGroup {
 
   @internal
   void dispose() {
-    _channel.setMethodCallHandler(null);
+    if (_handlerInstalled) {
+      _channel.setMethodCallHandler(null);
+      _handlerInstalled = false;
+    }
     _messages.close();
     _changes.close();
   }
@@ -245,6 +279,7 @@ class WindowGroup {
           _messages.add(message);
         } else {
           _backlog.add(message);
+          if (_backlog.length > maxBacklog) _backlog.removeAt(0);
         }
       case 'onWindowsChanged':
         final ids = (call.arguments as List<Object?>).cast<int>();
@@ -278,7 +313,10 @@ class WindowGroup {
     return _supported;
   }
 
-  Future<T?> _invoke<T>(String method, Map<String, Object?> arguments) {
+  Future<T?> _invoke<T>(
+    String method,
+    Map<String, Object?> arguments,
+  ) async {
     if (!_requireSupportKnown()) {
       throw UnsupportedError(
         'WindowManager.windows.$method() is not supported on this platform.',
@@ -288,12 +326,15 @@ class WindowGroup {
   }
 }
 
-void _checkFinite(double value, String name, {bool nonNegative = false}) {
-  if (value.isNaN || value.isInfinite) {
-    throw ArgumentError.value(value, name, 'must be finite');
-  }
-  if (nonNegative && value < 0) {
-    throw ArgumentError.value(value, name, 'must not be negative');
+void _checkRange(
+  double value,
+  String name,
+  double min, [
+  double max = WindowGroup._maxCoordinate,
+]) {
+  // NaN fails both comparisons, so test for being inside the range.
+  if (!(value >= min && value <= max)) {
+    throw ArgumentError.value(value, name, 'must be between $min and $max');
   }
 }
 

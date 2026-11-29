@@ -17,8 +17,17 @@
 
 ### Notes
 - No existing API changed. On Windows and Linux `windows.isSupported` is
-  false and the new methods throw `UnsupportedError`.
+  false, the new methods fail with `UnsupportedError`, and nothing touches a
+  platform channel.
 - Entrypoints have to be declared in the same file as `main`.
+- Windows created with `create` are force-closed when the last window the app
+  created itself closes.
+- The multi-window integration tests run with `flutter drive` (see the header
+  of `example/integration_test/multi_window_integration_test.dart`).
+
+### Known issues
+- macOS logs "Communicating on a dead channel." when a created window closes.
+  It comes from the Flutter engine during shutdown and has no visible effect.
 
 ## 0.5.1 - 2026-11-29 — Maintenance: bug fixes from a code and security review
 

@@ -32,9 +32,10 @@ public class IcefelixWindowManagerPlugin: NSObject, FlutterPlugin {
     let flutterApi = WindowFlutterApi(binaryMessenger: messenger)
     api.setFlutterApi(flutterApi)
 
-    WindowGroupHub.shared.register(registrar: registrar) { [weak api] in
-      api?.stopObserving()
-    }
+    WindowGroupHub.shared.register(
+      registrar: registrar,
+      onShown: { [weak api] in api?.windowWasShownExternally() },
+      onClosed: { [weak api] in api?.stopObserving() })
   }
 }
 
@@ -146,6 +147,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// none is pending. Only touched on the main thread.
   private var closeRequestTimeout: DispatchWorkItem?
 
+  /// Set by `stopObserving` once this instance's window has closed for good.
+  private var isStopped = false
+
   init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
     super.init()
@@ -155,6 +159,13 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// the plugin's `register(with:)` after `WindowHostApiSetup.setUp`.
   func setFlutterApi(_ api: WindowFlutterApi) {
     self.flutterApi = api
+  }
+
+  /// Pushes a fresh snapshot after the hub put this window on screen. No
+  /// AppKit notification this class observes is guaranteed to fire for that
+  /// (a window shown while the app is in the background does not become key).
+  func windowWasShownExternally() {
+    scheduleSnapshotEmit()
   }
 
   /// Stops pushing events to Dart. Called when a window created through
@@ -167,7 +178,12 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
     snapshotEmitWorkItem = nil
     closeRequestTimeout?.cancel()
     closeRequestTimeout = nil
+    if let monitor = activeResizeMonitor {
+      NSEvent.removeMonitor(monitor)
+      activeResizeMonitor = nil
+    }
     flutterApi = nil
+    isStopped = true
   }
 
   deinit {
@@ -188,6 +204,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// plugin's registrar. Falls back to NSApplication.shared.mainWindow if
   /// the registrar's view is not yet attached (headless or early registration).
   private var window: NSWindow? {
+    // A stopped instance belonged to a window that is gone; it must not fall
+    // back to the app's main window and start controlling that one.
+    if isStopped { return nil }
     return registrar?.view?.window ?? NSApplication.shared.mainWindow
   }
 

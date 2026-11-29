@@ -1,5 +1,6 @@
 // Copyright 2026 icefelix.com. BSD-3-Clause.
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:icefelix_window_manager/icefelix_window_manager.dart';
@@ -45,8 +46,16 @@ void main() {
   });
 
   tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
     messenger.setMockMethodCallHandler(_channel, null);
     windows.dispose();
+  });
+
+  test('dispose before initialize does not touch the platform channel', () {
+    // Regression: resetForTesting() used to require an initialized binary
+    // messenger even when nothing had been initialized.
+    createWindowGroup().dispose();
+    expect(calls, isEmpty);
   });
 
   group('before initialization', () {
@@ -61,29 +70,53 @@ void main() {
     });
   });
 
-  group('on a platform without a native implementation', () {
-    setUp(() => windows.initialize());
+  for (final platform in [TargetPlatform.windows, TargetPlatform.linux]) {
+    group('on $platform', () {
+      setUp(() async {
+        debugDefaultTargetPlatformOverride = platform;
+        mockNative();
+        await windows.initialize();
+      });
 
-    test('reports a single unsupported window', () async {
-      expect(windows.isSupported, isFalse);
-      expect(windows.current, const WindowId(1));
-      expect(windows.arguments, isNull);
-      expect(await windows.list(), const [WindowId(1)]);
-    });
+      test('reports a single unsupported window without calling native',
+          () async {
+        expect(windows.isSupported, isFalse);
+        expect(windows.current, const WindowId(1));
+        expect(windows.arguments, isNull);
+        expect(await windows.list(), const [WindowId(1)]);
+        expect(calls, isEmpty);
+      });
 
-    test('create, close, send, attach and detach throw UnsupportedError', () {
-      expect(() => windows.create(entrypoint: 'other'), throwsUnsupportedError);
-      expect(() => windows.close(const WindowId(2)), throwsUnsupportedError);
-      expect(
-        () => windows.send(const WindowId(2), 'x'),
-        throwsUnsupportedError,
-      );
-      expect(() => windows.attach(const WindowId(2)), throwsUnsupportedError);
-      expect(() => windows.detach(const WindowId(2)), throwsUnsupportedError);
+      test('every other method fails its future with UnsupportedError', () {
+        // The futures fail; nothing is thrown at the call site, so
+        // `unawaited(...)` and `.catchError(...)` behave as expected.
+        final futures = <Future<void>>[
+          windows.create(entrypoint: 'other'),
+          windows.close(const WindowId(2)),
+          windows.send(const WindowId(2), 'x'),
+          windows.attach(const WindowId(2)),
+          windows.detach(const WindowId(2)),
+        ];
+        for (final future in futures) {
+          expect(future, throwsUnsupportedError);
+        }
+      });
     });
+  }
+
+  test('macOS without the native plugin falls back to a single window',
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    await windows.initialize();
+
+    expect(windows.isSupported, isFalse);
+    expect(windows.current, const WindowId(1));
+    expect(() => windows.create(entrypoint: 'other'), throwsUnsupportedError);
   });
 
   group('with a native implementation', () {
+    setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.macOS);
+
     test('initialize reads this window id and launch arguments', () async {
       mockNative({
         'getContext': (_) => <String, Object?>{'id': 3, 'arguments': 'eq'},
@@ -141,11 +174,15 @@ void main() {
       await windows.initialize();
       calls.clear();
 
-      expect(() => windows.create(entrypoint: ''), throwsArgumentError);
+      await expectLater(
+        windows.create(entrypoint: ''),
+        throwsArgumentError,
+      );
       expect(calls, isEmpty);
     });
 
-    test('create rejects non-finite and negative bounds', () async {
+    test('create rejects sizes and positions native cannot represent',
+        () async {
       mockNative();
       await windows.initialize();
       calls.clear();
@@ -153,11 +190,14 @@ void main() {
       for (final bounds in const [
         WindowBounds(position: Offset(double.nan, 0), size: Size(1, 1)),
         WindowBounds(position: Offset(0, double.infinity), size: Size(1, 1)),
+        WindowBounds(position: Offset(-1e9, 0), size: Size(1, 1)),
         WindowBounds(size: Size(double.infinity, 1)),
         WindowBounds(size: Size(1, -1)),
+        WindowBounds(size: Size(0, 100)),
+        WindowBounds(size: Size(3e9, 3e9)),
       ]) {
-        expect(
-          () => windows.create(entrypoint: 'other', bounds: bounds),
+        await expectLater(
+          windows.create(entrypoint: 'other', bounds: bounds),
           throwsArgumentError,
         );
       }
@@ -264,6 +304,40 @@ void main() {
 
       expect(received, ['first', 'second', 'third']);
       await subscription.cancel();
+    });
+
+    test('the backlog keeps only the most recent messages', () async {
+      mockNative();
+      await windows.initialize();
+
+      for (var i = 0; i < WindowGroup.maxBacklog + 5; i++) {
+        await pushFromNative('onMessage', <String, Object?>{
+          'from': 2,
+          'data': i,
+        });
+      }
+      final received = <Object?>[];
+      final subscription = windows.messages.listen((m) => received.add(m.data));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(received, hasLength(WindowGroup.maxBacklog));
+      expect(received.first, 5);
+      expect(received.last, WindowGroup.maxBacklog + 4);
+      await subscription.cancel();
+    });
+
+    test('dispose after initialize stops delivering native calls', () async {
+      mockNative();
+      await windows.initialize();
+      final seen = <List<WindowId>>[];
+      windows.changes.listen(seen.add);
+
+      windows.dispose();
+      await pushFromNative('onWindowsChanged', <int>[1, 2]);
+
+      expect(seen, isEmpty);
+      // tearDown disposes again; a second dispose must be harmless.
+      windows = createWindowGroup();
     });
 
     test('changes emits the open windows when native reports them', () async {

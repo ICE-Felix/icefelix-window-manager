@@ -30,29 +30,59 @@ void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
   final wm = WindowManager.instance;
-  final supported = defaultTargetPlatform == TargetPlatform.macOS;
+  // Multiple windows exist only on macOS; elsewhere the tests are reported
+  // as skipped rather than as passing.
+  final unsupported = defaultTargetPlatform != TargetPlatform.macOS;
   final inbox = StreamController<WindowMessage>.broadcast();
+  final changes = <List<WindowId>>[];
   final opened = <WindowId>[];
 
   setUpAll(() async {
     await wm.ensureInitialized();
     runApp(const MaterialApp(home: Scaffold(body: SizedBox.shrink())));
     wm.windows.messages.listen(inbox.add);
+    wm.windows.changes.listen(changes.add);
   });
+
+  Future<void> waitUntil(
+    FutureOr<bool> Function() condition,
+    String description, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (await condition()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    fail('Timed out waiting for: $description');
+  }
+
+  Future<void> waitUntilClosed(WindowId id) => waitUntil(
+        () async => !(await wm.windows.list()).contains(id),
+        'window ${id.value} to close',
+      );
 
   tearDown(() async {
     final open = (await wm.windows.list()).toSet();
     for (final id in opened.where(open.contains)) {
+      // A test may have left the window refusing close requests.
+      await wm.windows.send(id, <String, Object?>{'preventClose': false});
       await wm.windows.close(id);
+      await waitUntilClosed(id);
     }
     opened.clear();
   });
 
-  Future<WindowId> open({String? arguments, WindowBounds? bounds}) async {
+  Future<WindowId> open({
+    String? arguments,
+    WindowBounds? bounds,
+    bool visible = true,
+  }) async {
     final id = await wm.windows.create(
       entrypoint: _entrypoint,
       arguments: arguments,
       bounds: bounds,
+      visible: visible,
     );
     opened.add(id);
     return id;
@@ -68,7 +98,10 @@ void main() {
     Map<Object?, Object?>? last;
     while (DateTime.now().isBefore(deadline)) {
       final reply = inbox.stream
-          .firstWhere((m) => m.from == id && m.data is Map)
+          .firstWhere(
+            (m) =>
+                m.from == id && m.data is Map && (m.data! as Map)['id'] != null,
+          )
           .timeout(const Duration(seconds: 2));
       await wm.windows.send(id, 'state');
       last = (await reply).data! as Map<Object?, Object?>;
@@ -78,132 +111,255 @@ void main() {
     fail('State predicate not satisfied within $timeout. Last state: $last');
   }
 
-  Future<void> waitForMainPosition(Offset position) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 3));
+  /// Checks that window [id] keeps satisfying [predicate] for [duration].
+  Future<void> expectStateStays(
+    WindowId id,
+    bool Function(Map<Object?, Object?>) predicate, {
+    Duration duration = const Duration(milliseconds: 600),
+  }) async {
+    final deadline = DateTime.now().add(duration);
     while (DateTime.now().isBefore(deadline)) {
-      await wm.refreshSnapshot();
-      if (wm.snapshot.value.bounds.position == position) return;
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final state = await waitForState(id, (_) => true);
+      expect(predicate(state), isTrue, reason: 'state changed to $state');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    fail('Main window did not reach $position: ${wm.snapshot.value.bounds}');
   }
+
+  Future<void> moveMainTo(Offset position) async {
+    await wm.setPosition(position);
+    await waitUntil(() async {
+      await wm.refreshSnapshot();
+      return wm.snapshot.value.bounds.position == position;
+    }, 'main window to reach $position');
+  }
+
+  bool at(Map<Object?, Object?> state, double x, double y) =>
+      state['x'] == x && state['y'] == y;
 
   Matcher platformError(String code) =>
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
 
-  testWidgets('the first window is supported and listed', (tester) async {
-    if (!supported) return;
-    expect(wm.windows.isSupported, isTrue);
-    expect(wm.windows.arguments, isNull);
-    expect(await wm.windows.list(), contains(wm.windows.current));
-  });
+  testWidgets(
+    'the first window is supported and listed',
+    (tester) async {
+      expect(wm.windows.isSupported, isTrue);
+      expect(wm.windows.arguments, isNull);
+      expect(await wm.windows.list(), contains(wm.windows.current));
+    },
+    skip: unsupported,
+  );
 
-  testWidgets('create opens a window with its own id, arguments and bounds',
-      (tester) async {
-    if (!supported) return;
-    final id = await open(
-      arguments: 'playlist',
-      bounds: const WindowBounds(
-        position: Offset(120, 140),
-        size: Size(320, 240),
-      ),
-    );
+  testWidgets(
+    'create opens a window with its own id, arguments and bounds',
+    (tester) async {
+      final id = await open(
+        arguments: 'playlist',
+        bounds: const WindowBounds(
+          position: Offset(120, 140),
+          size: Size(320, 240),
+        ),
+      );
 
-    expect(id, isNot(wm.windows.current));
-    expect(await wm.windows.list(), contains(id));
-    final state = await waitForState(id, (s) => s['width'] == 320.0);
-    expect(state['id'], id.value);
-    expect(state['arguments'], 'playlist');
-    expect(state['height'], 240.0);
-    expect(state['x'], 120.0);
-    expect(state['y'], 140.0);
-  });
+      expect(id, isNot(wm.windows.current));
+      expect(await wm.windows.list(), contains(id));
+      final state = await waitForState(
+        id,
+        (s) => s['width'] == 320.0 && s['state'] == 'normal',
+      );
+      expect(state['id'], id.value);
+      expect(state['arguments'], 'playlist');
+      expect(state['height'], 240.0);
+      expect(state['x'], 120.0);
+      expect(state['y'], 140.0);
+      expect(state['state'], 'normal');
+    },
+    skip: unsupported,
+  );
 
-  testWidgets('each window controls only itself', (tester) async {
-    if (!supported) return;
-    await wm.setTitle('first window');
-    await wm.setSize(const Size(640, 480));
-    final id = await open(bounds: const WindowBounds(size: Size(300, 200)));
+  testWidgets(
+    'each window controls only itself',
+    (tester) async {
+      await wm.setTitle('first window');
+      await wm.setSize(const Size(640, 480));
+      final id = await open(bounds: const WindowBounds(size: Size(300, 200)));
 
-    await wm.windows.send(id, <String, Object?>{'setTitle': 'second window'});
-    final state = await waitForState(id, (s) => s['title'] == 'second window');
+      await wm.windows.send(id, <String, Object?>{'setTitle': 'second window'});
+      final state =
+          await waitForState(id, (s) => s['title'] == 'second window');
 
-    expect(state['width'], 300.0);
-    expect(state['height'], 200.0);
-    await wm.refreshSnapshot();
-    expect(wm.snapshot.value.title, 'first window');
-    expect(wm.snapshot.value.bounds.size, const Size(640, 480));
-  });
+      expect(state['width'], 300.0);
+      expect(state['height'], 200.0);
+      await wm.refreshSnapshot();
+      expect(wm.snapshot.value.title, 'first window');
+      expect(wm.snapshot.value.bounds.size, const Size(640, 480));
+    },
+    skip: unsupported,
+  );
 
-  testWidgets('an attached window follows this window, a detached one stays',
-      (tester) async {
-    if (!supported) return;
-    await wm.setBounds(
-      const WindowBounds(position: Offset(100, 100), size: Size(400, 300)),
-    );
-    await waitForMainPosition(const Offset(100, 100));
-    final id = await open(
-      bounds: const WindowBounds(
-        position: Offset(100, 420),
-        size: Size(400, 150),
-      ),
-    );
-    await waitForState(id, (s) => s['x'] == 100.0 && s['y'] == 420.0);
+  testWidgets(
+    'an attached window follows this window, a detached one stays',
+    (tester) async {
+      await wm.setSize(const Size(400, 300));
+      await moveMainTo(const Offset(100, 100));
+      final id = await open(
+        bounds: const WindowBounds(
+          position: Offset(100, 420),
+          size: Size(400, 150),
+        ),
+      );
+      await waitForState(id, (s) => at(s, 100, 420));
 
-    await wm.windows.attach(id);
-    await wm.setPosition(const Offset(180, 130));
-    await waitForMainPosition(const Offset(180, 130));
-    final followed =
-        await waitForState(id, (s) => s['x'] == 180.0 && s['y'] == 450.0);
-    expect(followed['width'], 400.0);
+      await wm.windows.attach(id);
+      await moveMainTo(const Offset(180, 130));
+      final followed = await waitForState(id, (s) => at(s, 180, 450));
+      expect(followed['width'], 400.0);
 
-    await wm.windows.detach(id);
-    await wm.setPosition(const Offset(100, 100));
-    await waitForMainPosition(const Offset(100, 100));
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    await waitForState(id, (s) => s['x'] == 180.0 && s['y'] == 450.0);
-  });
+      await wm.windows.detach(id);
+      await moveMainTo(const Offset(100, 100));
+      await expectStateStays(id, (s) => at(s, 180, 450));
+    },
+    skip: unsupported,
+  );
 
-  testWidgets('attach rejects this window itself', (tester) async {
-    if (!supported) return;
-    await expectLater(
-      wm.windows.attach(wm.windows.current),
-      platformError('invalid_argument'),
-    );
-  });
+  testWidgets(
+    'attaching a hidden window keeps it hidden; it follows once shown',
+    (tester) async {
+      await wm.setSize(const Size(400, 300));
+      await moveMainTo(const Offset(100, 100));
+      final id = await open(
+        visible: false,
+        bounds: const WindowBounds(
+          position: Offset(100, 420),
+          size: Size(400, 150),
+        ),
+      );
 
-  testWidgets('close removes the window and reports the change',
-      (tester) async {
-    if (!supported) return;
-    final id = await open();
-    final change = wm.windows.changes
-        .firstWhere((ids) => !ids.contains(id))
-        .timeout(const Duration(seconds: 5));
+      await wm.windows.attach(id);
+      await expectStateStays(id, (s) => s['state'] == 'hidden');
 
-    await wm.windows.close(id);
+      await wm.windows.send(id, <String, Object?>{'visible': true});
+      await waitForState(id, (s) => s['state'] == 'normal' && at(s, 100, 420));
+      await moveMainTo(const Offset(160, 120));
+      await waitForState(id, (s) => at(s, 160, 440));
+    },
+    skip: unsupported,
+  );
 
-    expect(await change, contains(wm.windows.current));
-    expect(await wm.windows.list(), isNot(contains(id)));
-    await expectLater(
-        wm.windows.send(id, 'state'), platformError('window_not_found'));
-    await expectLater(wm.windows.close(id), platformError('window_not_found'));
-  });
+  testWidgets(
+    'a docked window stays docked after it is hidden and shown again',
+    (tester) async {
+      await wm.setSize(const Size(400, 300));
+      await moveMainTo(const Offset(100, 100));
+      final id = await open(
+        bounds: const WindowBounds(
+          position: Offset(100, 420),
+          size: Size(400, 150),
+        ),
+      );
+      await waitForState(id, (s) => at(s, 100, 420));
+      await wm.windows.attach(id);
 
-  testWidgets('several windows can be open at once', (tester) async {
-    if (!supported) return;
-    final first = await open(arguments: 'one');
-    final second = await open(arguments: 'two');
+      await wm.windows.send(id, <String, Object?>{'visible': false});
+      await waitForState(id, (s) => s['state'] == 'hidden');
+      await wm.windows.send(id, <String, Object?>{'visible': true});
+      await waitForState(id, (s) => s['state'] == 'normal');
 
-    expect(first, isNot(second));
-    expect((await waitForState(first, (s) => true))['arguments'], 'one');
-    expect((await waitForState(second, (s) => true))['arguments'], 'two');
-    expect(await wm.windows.list(), containsAll(<WindowId>[first, second]));
-  });
+      await moveMainTo(const Offset(150, 140));
+      await waitForState(id, (s) => at(s, 150, 460));
+    },
+    skip: unsupported,
+  );
+
+  testWidgets(
+    'attach rejects this window itself and docking cycles',
+    (tester) async {
+      await expectLater(
+        wm.windows.attach(wm.windows.current),
+        platformError('invalid_argument'),
+      );
+
+      final id = await open();
+      await wm.windows.attach(id);
+      final reply = inbox.stream
+          .firstWhere(
+            (m) => m.from == id && (m.data! as Map)['attachResult'] != null,
+          )
+          .timeout(const Duration(seconds: 5));
+      await wm.windows.send(id, <String, Object?>{
+        'attach': wm.windows.current.value,
+      });
+
+      expect(((await reply).data! as Map)['attachResult'], 'invalid_argument');
+    },
+    skip: unsupported,
+  );
+
+  testWidgets(
+    'close removes the window and reports the change',
+    (tester) async {
+      changes.clear();
+      final id = await open();
+      await waitUntil(
+        () => changes.any((ids) => ids.contains(id)),
+        'a change event listing the new window',
+      );
+
+      await wm.windows.close(id);
+      await waitUntilClosed(id);
+
+      await waitUntil(
+        () => changes.isNotEmpty && !changes.last.contains(id),
+        'a change event without the closed window',
+      );
+      expect(changes.last, contains(wm.windows.current));
+      await expectLater(
+        wm.windows.send(id, 'state'),
+        platformError('window_not_found'),
+      );
+      await expectLater(
+        wm.windows.close(id),
+        platformError('window_not_found'),
+      );
+    },
+    skip: unsupported,
+  );
+
+  testWidgets(
+    'close is a request the target window can refuse',
+    (tester) async {
+      final id = await open();
+      await wm.windows.send(id, <String, Object?>{'preventClose': true});
+      await waitForState(id, (_) => true);
+
+      await wm.windows.close(id);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(await wm.windows.list(), contains(id));
+
+      await wm.windows.send(id, <String, Object?>{'preventClose': false});
+      await waitForState(id, (_) => true);
+      await wm.windows.close(id);
+      await waitUntilClosed(id);
+    },
+    skip: unsupported,
+  );
+
+  testWidgets(
+    'several windows can be open at once',
+    (tester) async {
+      final first = await open(arguments: 'one');
+      final second = await open(arguments: 'two');
+
+      expect(first, isNot(second));
+      expect((await waitForState(first, (s) => true))['arguments'], 'one');
+      expect((await waitForState(second, (s) => true))['arguments'], 'two');
+      expect(await wm.windows.list(), containsAll(<WindowId>[first, second]));
+    },
+    skip: unsupported,
+  );
 
   testWidgets(
     'create fails cleanly when the entrypoint does not exist',
     (tester) async {
-      if (!supported) return;
       final before = await wm.windows.list();
 
       await expectLater(
@@ -213,6 +369,7 @@ void main() {
 
       expect(await wm.windows.list(), before);
     },
+    skip: unsupported,
     timeout: const Timeout(Duration(seconds: 40)),
   );
 }

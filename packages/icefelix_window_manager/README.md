@@ -134,14 +134,23 @@ Things to know:
   }
   ```
 
-- **Cost.** Each additional window costs one Flutter engine; a nearly empty
-  second window measured about 45 MB in a release build.
+- **Cost.** Each additional window costs one Flutter engine. As a rough
+  guide, a nearly empty second window added about 45 MB to a release build on
+  an Apple Silicon Mac (one measurement, not a benchmark).
 - **State.** Keep shared state in one window (usually the first) and have the
   others send it commands.
-- **Lifetime.** Windows created with `create` close when the last window the
-  app created itself closes.
+- **Docking.** A docked window stays in front of the window it is docked to
+  and is hidden and minimized with it. Docking only applies while both
+  windows are visible, so a window created with `visible: false` can be
+  attached right away and starts following once it calls `show()`.
+- **Lifetime.** Windows created with `create` are force-closed when the last
+  window the app created itself closes, without asking their `preventClose`.
+  `windows.close(id)`, by contrast, is a request the target can refuse.
 - **`create` waits** until the new window has called `ensureInitialized()`,
-  and fails with `window_start_failed` after 10 seconds if it never does.
+  and fails with `window_start_failed` after 10 seconds if it never does. The
+  window appears only once that has happened.
+- **Messages** sent to a window that is not listening yet are kept, up to the
+  most recent 1000.
 
 ## Showcase: polygon-shaped windows
 

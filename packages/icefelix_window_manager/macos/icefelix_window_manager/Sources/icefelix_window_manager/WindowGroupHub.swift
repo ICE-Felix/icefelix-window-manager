@@ -20,8 +20,20 @@ private final class WindowEntry {
   /// True once the window's Dart side called `getContext`, which means its
   /// method-call handler is installed and messages can be delivered.
   var isReady = false
+
+  /// True while a window the app created itself is closed. Such a window can
+  /// be shown again by the app, so its entry is kept and revived on its next
+  /// call instead of being removed.
+  var isClosed = false
+
+  /// Whether `create` was asked to show the window once it is ready.
+  var showWhenReady = false
+
   var pendingMessages: [[String: Any?]] = []
-  var closeObserver: NSObjectProtocol?
+  var observers: [NSObjectProtocol] = []
+
+  /// Tells this window's plugin instance that the hub put it on screen.
+  var onShown: (() -> Void)?
 
   /// Tells this window's plugin instance to stop talking to its engine.
   var onClosed: (() -> Void)?
@@ -38,6 +50,9 @@ private final class WindowEntry {
 
   var isOwned: Bool { engine != nil }
   var window: NSWindow? { ownedWindow ?? registrar?.view?.window }
+
+  /// Listed by `list` and `changes`, and counted as an open window.
+  var isListed: Bool { isReady && !isClosed }
 }
 
 /// Process-wide registry behind `WindowManager.instance.windows`.
@@ -57,18 +72,37 @@ final class WindowGroupHub {
 
   private static let defaultSize = NSSize(width: 800, height: 600)
 
+  /// Largest window dimension and coordinate `create` accepts. AppKit raises
+  /// an uncatchable exception for frames far outside the screen space.
+  private static let maxDimension: Double = 100_000
+  private static let maxCoordinate: Double = 10_000_000
+
+  /// Messages kept for a window that is not ready yet; older ones are dropped
+  /// beyond this.
+  private static let maxPendingMessages = 1000
+
   private var entries: [Int: WindowEntry] = [:]
   private var nextId = 1
+
+  /// Docking requested through `attach`: child id → parent id. Kept by the
+  /// hub because AppKit forgets a child window as soon as it is hidden.
+  private var dockParent: [Int: Int] = [:]
 
   /// Id and launch arguments reserved by an in-flight `create`, consumed by
   /// the plugin registration that the creation triggers.
   private var pendingCreation: (id: Int, arguments: String?)?
 
+  private var lastNotifiedIds: [Int] = []
+
   private init() {}
 
   // ============ REGISTRATION ============
 
-  func register(registrar: FlutterPluginRegistrar, onClosed: @escaping () -> Void) {
+  func register(
+    registrar: FlutterPluginRegistrar,
+    onShown: @escaping () -> Void,
+    onClosed: @escaping () -> Void
+  ) {
     let id: Int
     let arguments: String?
     if let pending = pendingCreation {
@@ -84,6 +118,7 @@ final class WindowGroupHub {
       name: WindowGroupHub.channelName, binaryMessenger: registrar.messenger)
     let entry = WindowEntry(id: id, channel: channel, arguments: arguments)
     entry.registrar = registrar
+    entry.onShown = onShown
     entry.onClosed = onClosed
     entries[id] = entry
     channel.setMethodCallHandler { [weak self] call, result in
@@ -98,13 +133,18 @@ final class WindowGroupHub {
       result(error("window_not_found", "The calling window is closed."))
       return
     }
+    if caller.isClosed {
+      // The app showed one of its own windows again after closing it.
+      caller.isClosed = false
+      notifyWindowsChanged()
+    }
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
     case "getContext":
       result(["id": caller.id, "arguments": caller.arguments])
       markReady(caller)
     case "list":
-      result(sortedIds())
+      result(listedIds())
     case "create":
       create(args: args, result: result)
     case "close":
@@ -120,10 +160,8 @@ final class WindowGroupHub {
       attach(child: child, to: caller, result: result)
     case "detach":
       guard let child = entry(args["child"], result: result) else { return }
-      if let childWindow = child.window, let parent = caller.window,
-        childWindow.parent === parent
-      {
-        parent.removeChildWindow(childWindow)
+      if dockParent[child.id] == caller.id {
+        undock(child)
       }
       result(nil)
     default:
@@ -131,8 +169,12 @@ final class WindowGroupHub {
     }
   }
 
+  /// Resolves the target of a call. Only windows that other windows can see
+  /// (see `WindowEntry.isListed`) or that are still starting can be addressed.
   private func entry(_ rawId: Any?, result: FlutterResult) -> WindowEntry? {
-    guard let id = rawId as? Int, let found = entries[id] else {
+    guard let id = rawId as? Int, let found = entries[id], !found.isClosed,
+      found.isReady || found.isOwned
+    else {
       result(error("window_not_found", "No open window has id \(rawId ?? "null")."))
       return nil
     }
@@ -143,19 +185,24 @@ final class WindowGroupHub {
     FlutterError(code: code, message: message, details: nil)
   }
 
-  private func sortedIds() -> [Int] {
-    entries.keys.sorted()
+  private func listedIds() -> [Int] {
+    entries.values.filter { $0.isListed }.map { $0.id }.sorted()
   }
 
   // ============ READY + MESSAGES ============
 
   private func markReady(_ entry: WindowEntry) {
-    installCloseObserverIfNeeded(entry)
+    installObserversIfNeeded(entry)
     guard !entry.isReady else { return }
     entry.isReady = true
 
     entry.startTimeout?.cancel()
     entry.startTimeout = nil
+    if entry.showWhenReady {
+      entry.showWhenReady = false
+      entry.window?.makeKeyAndOrderFront(nil)
+      entry.onShown?()
+    }
     if let startResult = entry.startResult {
       entry.startResult = nil
       startResult(entry.id)
@@ -172,14 +219,19 @@ final class WindowGroupHub {
   private func deliver(_ message: [String: Any?], to target: WindowEntry) {
     if target.isReady {
       target.channel.invokeMethod("onMessage", arguments: message)
-    } else {
-      target.pendingMessages.append(message)
+      return
+    }
+    target.pendingMessages.append(message)
+    if target.pendingMessages.count > WindowGroupHub.maxPendingMessages {
+      target.pendingMessages.removeFirst()
     }
   }
 
   private func notifyWindowsChanged() {
-    let ids = sortedIds()
-    for entry in entries.values where entry.isReady {
+    let ids = listedIds()
+    guard ids != lastNotifiedIds else { return }
+    lastNotifiedIds = ids
+    for entry in entries.values where entry.isListed {
       entry.channel.invokeMethod("onWindowsChanged", arguments: ids)
     }
   }
@@ -191,6 +243,23 @@ final class WindowGroupHub {
       result(error("invalid_argument", "entrypoint must not be empty."))
       return
     }
+    let width = args["width"] as? Double ?? Double(WindowGroupHub.defaultSize.width)
+    let height = args["height"] as? Double ?? Double(WindowGroupHub.defaultSize.height)
+    let x = args["x"] as? Double
+    let y = args["y"] as? Double
+    let dimensions = 1...WindowGroupHub.maxDimension
+    let coordinates = -WindowGroupHub.maxCoordinate...WindowGroupHub.maxCoordinate
+    guard dimensions.contains(width), dimensions.contains(height),
+      coordinates.contains(x ?? 0), coordinates.contains(y ?? 0)
+    else {
+      result(
+        error(
+          "invalid_argument",
+          "Window size must be between 1 and \(Int(WindowGroupHub.maxDimension)) and "
+            + "its position within ±\(Int(WindowGroupHub.maxCoordinate))."))
+      return
+    }
+
     let id = nextId
     nextId += 1
 
@@ -220,9 +289,7 @@ final class WindowGroupHub {
       return
     }
 
-    let size = NSSize(
-      width: args["width"] as? Double ?? WindowGroupHub.defaultSize.width,
-      height: args["height"] as? Double ?? WindowGroupHub.defaultSize.height)
+    let size = NSSize(width: width, height: height)
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -230,8 +297,8 @@ final class WindowGroupHub {
     window.isReleasedWhenClosed = false
     window.title = ProcessInfo.processInfo.processName
     window.contentViewController = controller
-    if let x = args["x"] as? Double, let y = args["y"] as? Double {
-      window.setFrameFromFlutterCoords(NSRect(x: x, y: y, width: size.width, height: size.height))
+    if let x = x, let y = y {
+      window.setFrameFromFlutterCoords(NSRect(x: x, y: y, width: width, height: height))
     } else {
       window.setFrame(NSRect(origin: window.frame.origin, size: size), display: true)
       window.center()
@@ -240,7 +307,10 @@ final class WindowGroupHub {
     entry.engine = engine
     entry.controller = controller
     entry.ownedWindow = window
-    installCloseObserverIfNeeded(entry)
+    // Shown only once its Dart side is running, so a window whose entrypoint
+    // cannot start never appears as an empty frame.
+    entry.showWhenReady = args["visible"] as? Bool ?? true
+    installObserversIfNeeded(entry)
 
     entry.startResult = result
     let timeout = DispatchWorkItem { [weak self, weak entry] in
@@ -252,16 +322,13 @@ final class WindowGroupHub {
           "window_start_failed",
           "The window for '\(entrypoint)' did not start within "
             + "\(Int(WindowGroupHub.startTimeoutSeconds)) s. The entrypoint must be a top-level "
-            + "function declared in the same file as main, annotated with @pragma('vm:entry-point'), that calls "
+            + "function declared in the same file as main, annotated with "
+            + "@pragma('vm:entry-point'), that calls "
             + "WindowManager.instance.ensureInitialized()."))
     }
     entry.startTimeout = timeout
     DispatchQueue.main.asyncAfter(
       deadline: .now() + WindowGroupHub.startTimeoutSeconds, execute: timeout)
-
-    if args["visible"] as? Bool ?? true {
-      window.makeKeyAndOrderFront(nil)
-    }
   }
 
   // ============ ATTACH ============
@@ -271,28 +338,57 @@ final class WindowGroupHub {
       result(error("invalid_argument", "A window cannot be attached to itself."))
       return
     }
-    guard let parentWindow = parent.window, let childWindow = child.window else {
-      result(error("no_window", "The window is not on screen yet."))
-      return
-    }
-    var ancestor = parentWindow.parent
+    var ancestor = dockParent[parent.id]
     while let current = ancestor {
-      if current === childWindow {
+      if current == child.id {
         result(
           error(
             "invalid_argument",
             "Window \(child.id) is already an ancestor of window \(parent.id)."))
         return
       }
-      ancestor = current.parent
+      ancestor = dockParent[current]
     }
-    if let previous = childWindow.parent, previous !== parentWindow {
-      previous.removeChildWindow(childWindow)
+    if dockParent[child.id] != parent.id {
+      undock(child)
+      dockParent[child.id] = parent.id
     }
-    if childWindow.parent == nil {
-      parentWindow.addChildWindow(childWindow, ordered: .above)
-    }
+    applyDocking(for: child)
     result(nil)
+  }
+
+  /// Makes AppKit's child-window relation match `dockParent` for `child`.
+  ///
+  /// `addChildWindow` puts a hidden child on screen, and AppKit drops the
+  /// relation when a child is hidden. So the relation is only established
+  /// while both windows are visible, and re-established when they are again
+  /// (see `installObserversIfNeeded`).
+  private func applyDocking(for child: WindowEntry) {
+    guard let parentId = dockParent[child.id], let parent = entries[parentId],
+      let childWindow = child.window, let parentWindow = parent.window,
+      childWindow.isVisible, parentWindow.isVisible, childWindow.parent !== parentWindow
+    else { return }
+    childWindow.parent?.removeChildWindow(childWindow)
+    parentWindow.addChildWindow(childWindow, ordered: .above)
+  }
+
+  private func undock(_ child: WindowEntry) {
+    guard let parentId = dockParent.removeValue(forKey: child.id) else { return }
+    if let childWindow = child.window, let parentWindow = entries[parentId]?.window,
+      childWindow.parent === parentWindow
+    {
+      parentWindow.removeChildWindow(childWindow)
+    }
+  }
+
+  /// Ends every docking that involves `entry`, as parent or as child.
+  private func undockAll(involving entry: WindowEntry) {
+    undock(entry)
+    for (childId, parentId) in dockParent where parentId == entry.id {
+      if let child = entries[childId] {
+        undock(child)
+      }
+    }
   }
 
   // ============ CLOSE ============
@@ -306,66 +402,89 @@ final class WindowGroupHub {
     }
   }
 
-  private func installCloseObserverIfNeeded(_ entry: WindowEntry) {
-    guard entry.closeObserver == nil, let window = entry.window else { return }
-    entry.closeObserver = NotificationCenter.default.addObserver(
-      forName: NSWindow.willCloseNotification, object: window, queue: .main
-    ) { [weak self, weak entry] _ in
-      guard let self = self, let entry = entry else { return }
-      self.remove(entry, closeWindow: false)
+  private func installObserversIfNeeded(_ entry: WindowEntry) {
+    guard entry.observers.isEmpty, let window = entry.window else { return }
+    let center = NotificationCenter.default
+    entry.observers.append(
+      center.addObserver(
+        forName: NSWindow.willCloseNotification, object: window, queue: .main
+      ) { [weak self, weak entry] _ in
+        guard let self = self, let entry = entry else { return }
+        self.windowWillClose(entry)
+      })
+    // Fires when the window is shown or hidden: the moment to restore a
+    // docking that AppKit dropped, on either side of it.
+    entry.observers.append(
+      center.addObserver(
+        forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+      ) { [weak self, weak entry] _ in
+        guard let self = self, let entry = entry else { return }
+        self.applyDocking(for: entry)
+        for (childId, parentId) in self.dockParent where parentId == entry.id {
+          if let child = self.entries[childId] {
+            self.applyDocking(for: child)
+          }
+        }
+      })
+  }
+
+  private func windowWillClose(_ entry: WindowEntry) {
+    if entry.isOwned {
+      remove(entry, closeWindow: false)
+      return
+    }
+    // A window the app created itself may be shown again later, so its entry
+    // stays; it just stops being listed until its Dart side calls in again.
+    undockAll(involving: entry)
+    entry.isClosed = true
+    closeOwnedWindowsIfNoAppWindowIsOpen()
+    notifyWindowsChanged()
+  }
+
+  /// The windows this plugin created do not keep the app alive on their own:
+  /// once the last window the app created itself is closed, they close too.
+  /// This is a forced close, like `WindowManager.destroy()`.
+  private func closeOwnedWindowsIfNoAppWindowIsOpen() {
+    guard !entries.values.contains(where: { !$0.isOwned && $0.isListed }) else { return }
+    for owned in entries.values where owned.isOwned {
+      remove(owned, closeWindow: true)
     }
   }
 
-  /// Forgets `entry` and releases what the hub owns for it. Called when its
-  /// window is closing, or with `closeWindow: true` to close it as well.
+  /// Forgets a window the hub created and releases what it owns for it.
+  /// Called when the window is closing, or with `closeWindow: true` to close
+  /// it as well.
   private func remove(_ entry: WindowEntry, closeWindow: Bool) {
     guard entries[entry.id] === entry else { return }
+    undockAll(involving: entry)
     entries[entry.id] = nil
     entry.startTimeout?.cancel()
     entry.startTimeout = nil
-    if let observer = entry.closeObserver {
-      NotificationCenter.default.removeObserver(observer)
-      entry.closeObserver = nil
-    }
+    entry.observers.forEach { NotificationCenter.default.removeObserver($0) }
+    entry.observers = []
     if let startResult = entry.startResult {
       entry.startResult = nil
       startResult(error("window_start_failed", "The window was closed before it started."))
     }
-
-    if let window = entry.window {
-      // Docked windows outlive the window they were docked to.
-      for child in window.childWindows ?? [] {
-        window.removeChildWindow(child)
-      }
-      window.parent?.removeChildWindow(window)
-      if closeWindow {
-        window.close()
-      }
+    if closeWindow {
+      entry.window?.close()
     }
 
-    if entry.isOwned {
-      let engine = entry.engine
-      var controller = entry.controller
-      let window = entry.ownedWindow
-      entry.engine = nil
-      entry.controller = nil
-      entry.ownedWindow = nil
-      entry.channel.setMethodCallHandler(nil)
-      entry.onClosed?()
-      // Release after the current close notification has been delivered.
-      DispatchQueue.main.async {
-        // The view controller goes first: it still talks to its engine
-        // while it is being torn down.
-        window?.contentViewController = nil
-        controller = nil
-        engine?.shutDownEngine()
-      }
-    } else if !entries.values.contains(where: { !$0.isOwned }) {
-      // The last window created by the app itself is gone: the windows this
-      // plugin created do not keep the app alive on their own.
-      for owned in entries.values where owned.isOwned {
-        remove(owned, closeWindow: true)
-      }
+    let engine = entry.engine
+    var controller = entry.controller
+    let window = entry.ownedWindow
+    entry.engine = nil
+    entry.controller = nil
+    entry.ownedWindow = nil
+    entry.channel.setMethodCallHandler(nil)
+    entry.onClosed?()
+    // Release after the current close notification has been delivered.
+    DispatchQueue.main.async {
+      // The view controller goes first: it still talks to its engine while
+      // it is being torn down.
+      window?.contentViewController = nil
+      controller = nil
+      engine?.shutDownEngine()
     }
     notifyWindowsChanged()
   }
