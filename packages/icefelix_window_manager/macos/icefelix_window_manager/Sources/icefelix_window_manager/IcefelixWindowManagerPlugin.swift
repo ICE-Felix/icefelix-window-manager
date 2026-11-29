@@ -7,6 +7,21 @@ import FlutterMacOS
 /// implementation, and constructs a `WindowFlutterApi` caller so the native
 /// layer can push snapshot/displays/close-request events back into Dart.
 public class IcefelixWindowManagerPlugin: NSObject, FlutterPlugin {
+  /// Called on the main thread for every window created through
+  /// `WindowManager.instance.windows.create`, before its Dart code can reach
+  /// any plugin. Each window runs its own Flutter engine, so plugins have to
+  /// be registered again for it. Set this once, typically in
+  /// `MainFlutterWindow.awakeFromNib`:
+  ///
+  /// ```swift
+  /// IcefelixWindowManagerPlugin.onWindowCreated = { controller in
+  ///   RegisterGeneratedPlugins(registry: controller)
+  /// }
+  /// ```
+  ///
+  /// When unset, only this plugin is available in the new windows.
+  public static var onWindowCreated: ((FlutterViewController) -> Void)?
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let messenger = registrar.messenger
     let api = WindowHostApiImpl(registrar: registrar)
@@ -16,6 +31,11 @@ public class IcefelixWindowManagerPlugin: NSObject, FlutterPlugin {
     // installs the corresponding handler via WindowFlutterApi.setUp().
     let flutterApi = WindowFlutterApi(binaryMessenger: messenger)
     api.setFlutterApi(flutterApi)
+
+    WindowGroupHub.shared.register(
+      registrar: registrar,
+      onShown: { [weak api] in api?.windowWasShownExternally() },
+      onClosed: { [weak api] in api?.stopObserving() })
   }
 }
 
@@ -127,6 +147,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// none is pending. Only touched on the main thread.
   private var closeRequestTimeout: DispatchWorkItem?
 
+  /// Set by `stopObserving` once this instance's window has closed for good.
+  private var isStopped = false
+
   init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
     super.init()
@@ -136,6 +159,31 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// the plugin's `register(with:)` after `WindowHostApiSetup.setUp`.
   func setFlutterApi(_ api: WindowFlutterApi) {
     self.flutterApi = api
+  }
+
+  /// Pushes a fresh snapshot after the hub put this window on screen. No
+  /// AppKit notification this class observes is guaranteed to fire for that
+  /// (a window shown while the app is in the background does not become key).
+  func windowWasShownExternally() {
+    scheduleSnapshotEmit()
+  }
+
+  /// Stops pushing events to Dart. Called when a window created through
+  /// `WindowGroup.create` closes, just before its engine shuts down: later
+  /// AppKit notifications for that window must not reach the dead engine.
+  func stopObserving() {
+    notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    notificationObservers = []
+    snapshotEmitWorkItem?.cancel()
+    snapshotEmitWorkItem = nil
+    closeRequestTimeout?.cancel()
+    closeRequestTimeout = nil
+    if let monitor = activeResizeMonitor {
+      NSEvent.removeMonitor(monitor)
+      activeResizeMonitor = nil
+    }
+    flutterApi = nil
+    isStopped = true
   }
 
   deinit {
@@ -156,6 +204,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// plugin's registrar. Falls back to NSApplication.shared.mainWindow if
   /// the registrar's view is not yet attached (headless or early registration).
   private var window: NSWindow? {
+    // A stopped instance belonged to a window that is gone; it must not fall
+    // back to the app's main window and start controlling that one.
+    if isStopped { return nil }
     return registrar?.view?.window ?? NSApplication.shared.mainWindow
   }
 
@@ -427,7 +478,10 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
       w.performDrag(with: evt)
       return
     }
-    let loc = NSEvent.mouseLocation
+    // `mouseEvent(with:location:)` takes a point in the window's own
+    // coordinates, while `NSEvent.mouseLocation` is in screen coordinates.
+    // Passing the screen point made the window jump when the drag started.
+    let loc = w.convertPoint(fromScreen: NSEvent.mouseLocation)
     if let evt = NSEvent.mouseEvent(
       with: .leftMouseDown,
       location: loc,

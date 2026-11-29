@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.6.0 - 2026-11-29 — Multiple windows on macOS
+
+### Added
+- **`WindowManager.instance.windows` (macOS):** open additional windows, each
+  running its own Flutter engine and controlled by the existing API from its
+  own code.
+  - `create` opens a window at a named entrypoint, with launch arguments,
+    bounds and an option to start hidden.
+  - `send` and `messages` pass standard-codec values between windows.
+  - `attach` and `detach` dock a window to another so they move together.
+  - `list`, `close`, `current`, `arguments` and `changes` cover the rest.
+- **`IcefelixWindowManagerPlugin.onWindowCreated` (Swift):** hook for
+  registering the app's plugins in the windows created this way.
+- The example app opens a docked second window.
+
+### Fixed
+- **macOS:** `startDrag()` no longer makes the window jump when it is called
+  after the mouse-down event has passed, which is the normal case from a
+  Flutter gesture callback such as `onPanStart`.
+
+### Notes
+- No existing API changed. On Windows and Linux `windows.isSupported` is
+  false, the new methods fail with `UnsupportedError`, and nothing touches a
+  platform channel.
+- Entrypoints have to be declared in the same file as `main`.
+- Windows created with `create` are force-closed when the last window the app
+  created itself closes.
+- The multi-window integration tests run with `flutter drive` (see the header
+  of `example/integration_test/multi_window_integration_test.dart`).
+
+### Known issues
+- macOS logs "Communicating on a dead channel." when a created window closes.
+  It comes from the Flutter engine during shutdown and has no visible effect.
+
 ## 0.5.1 - 2026-11-29 — Maintenance: bug fixes from a code and security review
 
 ### Fixed
