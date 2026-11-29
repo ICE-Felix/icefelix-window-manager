@@ -88,6 +88,7 @@ void main() {
     WindowManagerPlatform.instance = mock;
     WindowManager.resetForTesting();
     when(mock.ensureInitialized).thenAnswer((_) async => _snapshotRaw());
+    when(mock.listDisplays).thenAnswer((_) async => [_displayA()]);
     when(mock.getPlatformInfo).thenAnswer(
       (_) async => PlatformInfoRaw(target: 'macos', isSandboxed: false),
     );
@@ -118,14 +119,23 @@ void main() {
       expect(primary.isPrimary, isTrue);
     });
 
-    test('events stream is broadcast (multi-listener)', () {
+    test('events stream is broadcast: every listener receives the event',
+        () async {
       final stream = WindowManager.instance.displays.events;
-      final sub1 = stream.listen((_) {});
-      final sub2 = stream.listen((_) {});
-      expect(sub1, isNotNull);
-      expect(sub2, isNotNull);
-      sub1.cancel();
-      sub2.cancel();
+      final first = <DisplayEvent>[];
+      final second = <DisplayEvent>[];
+      final sub1 = stream.listen(first.add);
+      final sub2 = stream.listen(second.add);
+
+      WindowManager.instance
+          .debugSimulateDisplaysChanged([_displayA(), _displayB()]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(first.single, isA<DisplayAddedEvent>());
+      expect(second.single, isA<DisplayAddedEvent>());
+
+      await sub1.cancel();
+      await sub2.cancel();
     });
 
     test('handleDisplaysChanged emits Added when new display appears',
@@ -133,8 +143,8 @@ void main() {
       final events = <DisplayEvent>[];
       final sub = WindowManager.instance.displays.events.listen(events.add);
 
-      // After C2: ensureInitialized seeded lastKnown with snapshot.currentDisplay
-      // (m1), so this first call with just [m1] should emit ZERO Added events.
+      // ensureInitialized seeded lastKnown with the platform display list
+      // ([m1]), so this first call with just [m1] should emit ZERO Added events.
       WindowManager.instance.debugSimulateDisplaysChanged([_displayA()]);
       await Future<void>.delayed(Duration.zero);
       expect(
@@ -208,14 +218,22 @@ void main() {
   });
 
   group('WindowManager events stream', () {
-    test('events stream is broadcast', () {
+    test('events stream is broadcast: every listener receives the event',
+        () async {
       final stream = WindowManager.instance.events;
-      final sub1 = stream.listen((_) {});
-      final sub2 = stream.listen((_) {});
-      expect(sub1, isNotNull);
-      expect(sub2, isNotNull);
-      sub1.cancel();
-      sub2.cancel();
+      final first = <WindowEvent>[];
+      final second = <WindowEvent>[];
+      final sub1 = stream.listen(first.add);
+      final sub2 = stream.listen(second.add);
+
+      WindowManager.instance
+          .debugSimulateSnapshotChange(_snapshotRaw(isFocused: false));
+
+      expect(first.single, isA<WindowFocusEvent>());
+      expect(second.single, isA<WindowFocusEvent>());
+
+      await sub1.cancel();
+      await sub2.cancel();
     });
 
     test('onSnapshotChanged emits WindowResizeEvent on size change', () async {
@@ -315,35 +333,23 @@ void main() {
     });
   });
 
-  group('WindowDisplays seeding (W1.1 patch C2)', () {
+  group('WindowDisplays seeding', () {
     test(
-        'ensureInitialized seeds lastKnown with initial display so no '
-        'phantom Added event fires for the initial display', () async {
+        'displays-changed notification repeating the initial display list '
+        'emits no display events', () async {
+      WindowManager.resetForTesting();
+      when(mock.listDisplays)
+          .thenAnswer((_) async => [_displayA(), _displayB()]);
+      await WindowManager.instance.ensureInitialized();
+
       final events = <DisplayEvent>[];
       final sub = WindowManager.instance.displays.events.listen(events.add);
 
-      // Simulate native sending the initial display list (which contains the
-      // same primary display already in snapshot.currentDisplay).
-      WindowManager.instance.debugSimulateDisplaysChanged([_displayA()]);
-      await Future<void>.delayed(Duration.zero);
-
-      // BEFORE C2 fix: this would emit DisplayAddedEvent for m1 (phantom).
-      // AFTER C2 fix: no event because m1 is already in seeded lastKnown.
-      expect(
-        events.whereType<DisplayAddedEvent>().length,
-        0,
-        reason: 'Initial primary display should be seeded, not re-emitted',
-      );
-
-      // But adding a second display SHOULD still emit Added.
       WindowManager.instance
           .debugSimulateDisplaysChanged([_displayA(), _displayB()]);
       await Future<void>.delayed(Duration.zero);
-      expect(events.whereType<DisplayAddedEvent>().length, 1);
-      expect(
-        (events.first as DisplayAddedEvent).display.id,
-        const DisplayId('m2'),
-      );
+
+      expect(events, isEmpty);
 
       await sub.cancel();
     });

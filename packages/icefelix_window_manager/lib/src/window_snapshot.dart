@@ -68,8 +68,11 @@ class WindowSnapshot {
   final String title;
   final bool isFocused;
 
-  /// Reflects ACTUAL platform state, not the last `WindowManager.setAlwaysOnTop`
-  /// call. On Wayland without zwlr_layer_shell, may stay `false` despite setter.
+  /// On Windows and Linux this reflects the last value set through
+  /// `WindowManager.setAlwaysOnTop`, not the state the OS actually applied
+  /// (on Wayland, for example, the window may not be on top even though this
+  /// is `true`). On macOS it is also `true` when the window level was raised
+  /// to floating or above by other means.
   final bool alwaysOnTop;
   final bool skipTaskbar;
   final bool resizable;

@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'display.dart';
 import 'messages.g.dart';
@@ -36,7 +37,7 @@ class WindowManager {
   // ============ INTERNAL STATE ============
   final _SnapshotValueNotifier _snapshot = _SnapshotValueNotifier();
   WindowPlatform? _platform;
-  bool _initialized = false;
+  bool _initStarted = false;
   // sync:true so listeners run synchronously during _events.add(). Required
   // by the preventClose flow: the Pigeon-generated WindowFlutterApi.onCloseRequest
   // returns bool synchronously (no await), so the adapter has to read
@@ -86,22 +87,72 @@ class WindowManager {
   /// - If [bounds.position] is null: only size applied (position unchanged).
   ///
   /// On Wayland: position is always ignored; size applied.
+  ///
+  /// Throws a [PlatformException] with code `display_not_found` if [display]
+  /// is provided together with a position and no connected display has that
+  /// id.
+  ///
+  /// Throws [ArgumentError] if a coordinate or dimension is NaN or infinite,
+  /// or if the width or height is negative.
   Future<void> setBounds(WindowBounds bounds, {DisplayId? display}) {
+    final position = bounds.position;
+    if (position != null) {
+      _checkFinite(position.dx, 'bounds.position.dx');
+      _checkFinite(position.dy, 'bounds.position.dy');
+    }
+    _checkFinite(bounds.size.width, 'bounds.size.width', nonNegative: true);
+    _checkFinite(bounds.size.height, 'bounds.size.height', nonNegative: true);
+    if (display != null && position != null) {
+      return _setBoundsOnDisplay(position, bounds.size, display);
+    }
     return WindowManagerPlatform.instance.setBounds(
       WindowBoundsRaw(
-        position: bounds.position == null
+        position: position == null
             ? null
-            : OffsetRaw(dx: bounds.position!.dx, dy: bounds.position!.dy),
+            : OffsetRaw(dx: position.dx, dy: position.dy),
         size: SizeRaw(width: bounds.size.width, height: bounds.size.height),
       ),
       display?.value,
     );
   }
 
+  /// Translates [position] from [display]-relative to global coordinates and
+  /// applies it. No native implementation resolves the display id itself, so
+  /// the origin is looked up here and the platform receives a global position.
+  Future<void> _setBoundsOnDisplay(
+    Offset position,
+    Size size,
+    DisplayId display,
+  ) async {
+    final displays = await WindowManagerPlatform.instance.listDisplays();
+    final origin = displays.where((d) => d.id == display.value).firstOrNull;
+    if (origin == null) {
+      throw PlatformException(
+        code: 'display_not_found',
+        message: 'No display with id ${display.value}',
+      );
+    }
+    await WindowManagerPlatform.instance.setBounds(
+      WindowBoundsRaw(
+        position: OffsetRaw(
+          dx: origin.bounds.x + position.dx,
+          dy: origin.bounds.y + position.dy,
+        ),
+        size: SizeRaw(width: size.width, height: size.height),
+      ),
+      null,
+    );
+  }
+
   /// Set the window frame size (includes the titlebar on styles that have
   /// one). [setSize], [setMinSize], [setMaxSize] and `snapshot.bounds.size`
   /// all share this frame-based coordinate space. Top-left is preserved.
+  ///
+  /// Throws [ArgumentError] if the width or height is NaN, infinite or
+  /// negative.
   Future<void> setSize(Size size) {
+    _checkFinite(size.width, 'size.width', nonNegative: true);
+    _checkFinite(size.height, 'size.height', nonNegative: true);
     return WindowManagerPlatform.instance.setSize(
       SizeRaw(width: size.width, height: size.height),
     );
@@ -110,7 +161,14 @@ class WindowManager {
   /// Set minimum window frame size. Pass `null` to clear the constraint.
   /// Same coordinate space as [setSize] (frame, titlebar included). Future
   /// drag-resize and `setSize` calls clamp against this bound.
+  ///
+  /// Throws [ArgumentError] if the width or height is NaN, infinite or
+  /// negative.
   Future<void> setMinSize(Size? size) {
+    if (size != null) {
+      _checkFinite(size.width, 'size.width', nonNegative: true);
+      _checkFinite(size.height, 'size.height', nonNegative: true);
+    }
     return WindowManagerPlatform.instance.setMinSize(
       size == null ? null : SizeRaw(width: size.width, height: size.height),
     );
@@ -119,14 +177,27 @@ class WindowManager {
   /// Set maximum window frame size. Pass `null` to clear the constraint.
   /// Same coordinate space as [setSize] (frame, titlebar included).
   /// `maximize()` (zoom on macOS) also respects this bound.
+  ///
+  /// An infinite width or height (for example [Size.infinite]) leaves that
+  /// axis unbounded.
+  ///
+  /// Throws [ArgumentError] if the width or height is NaN or negative.
   Future<void> setMaxSize(Size? size) {
-    return WindowManagerPlatform.instance.setMaxSize(
-      size == null ? null : SizeRaw(width: size.width, height: size.height),
-    );
+    if (size == null) {
+      return WindowManagerPlatform.instance.setMaxSize(null);
+    }
+    final width = _boundedMaxExtent(size.width, 'size.width');
+    final height = _boundedMaxExtent(size.height, 'size.height');
+    return WindowManagerPlatform.instance
+        .setMaxSize(SizeRaw(width: width, height: height));
   }
 
   /// Set window position in global virtual desktop coords. No-op on Wayland.
+  ///
+  /// Throws [ArgumentError] if a coordinate is NaN or infinite.
   Future<void> setPosition(Offset position) {
+    _checkFinite(position.dx, 'position.dx');
+    _checkFinite(position.dy, 'position.dy');
     return WindowManagerPlatform.instance.setPosition(
       OffsetRaw(dx: position.dx, dy: position.dy),
     );
@@ -239,8 +310,12 @@ class WindowManager {
   // =========================================================================
 
   /// Opacity 0.0 (transparent) to 1.0 (opaque). No-op on Wayland.
-  Future<void> setOpacity(double opacity) =>
-      WindowManagerPlatform.instance.setOpacity(opacity);
+  ///
+  /// Throws [ArgumentError] if [opacity] is NaN or infinite.
+  Future<void> setOpacity(double opacity) {
+    _checkFinite(opacity, 'opacity');
+    return WindowManagerPlatform.instance.setOpacity(opacity);
+  }
 
   Future<void> setBackgroundColor(Color color) =>
       WindowManagerPlatform.instance.setBackgroundColor(color.toARGB32());
@@ -251,6 +326,12 @@ class WindowManager {
   /// Native icon file. Use platform-appropriate format: .ico (Windows), .icns
   /// (macOS), .png (Linux). Path must be **absolute filesystem path**; Flutter
   /// asset URIs not supported in v0.1.0.
+  ///
+  /// On macOS this sets the application (Dock) icon, not a per-window icon.
+  ///
+  /// The file is loaded with the app's privileges, so the path must come from
+  /// a trusted source. On Windows a UNC path (`\\host\share\icon.ico`)
+  /// triggers a network request.
   Future<void> setIcon(String filesystemPath) =>
       WindowManagerPlatform.instance.setIcon(filesystemPath);
 
@@ -264,17 +345,26 @@ class WindowManager {
   /// Windows: native `SetWindowRgn`. macOS: `NSWindow.contentView.layer` mask
   /// (visual only — chrome unaffected; pair with [setFrameless] for the
   /// expected effect). Linux: not implemented in v0.3.x.
-  Future<void> setShape(List<Offset>? points) =>
-      WindowManagerPlatform.instance.setShape(
-        points?.map((p) => OffsetRaw(dx: p.dx, dy: p.dy)).toList(),
-      );
+  ///
+  /// Throws [ArgumentError] if a point coordinate is NaN or infinite.
+  Future<void> setShape(List<Offset>? points) {
+    if (points != null) {
+      for (var i = 0; i < points.length; i++) {
+        _checkFinite(points[i].dx, 'points[$i].dx');
+        _checkFinite(points[i].dy, 'points[$i].dy');
+      }
+    }
+    return WindowManagerPlatform.instance.setShape(
+      points?.map((p) => OffsetRaw(dx: p.dx, dy: p.dy)).toList(),
+    );
+  }
 
   // =========================================================================
   // CLOSE INTERCEPTION
   // =========================================================================
 
   /// When true, close attempts fire WindowCloseRequestEvent on events stream
-  /// (added in Task 8) INSTEAD of closing immediately. Consumer must call
+  /// INSTEAD of closing immediately. Consumer must call
   /// `preventDefault()` synchronously in handler to block; otherwise close proceeds.
   Future<void> setPreventClose(bool value) =>
       WindowManagerPlatform.instance.setPreventClose(value);
@@ -286,27 +376,41 @@ class WindowManager {
   /// Throws [UnsupportedError] if called on Android, iOS, Web, or Fuchsia.
   /// Throws [StateError] if called twice.
   Future<void> ensureInitialized() async {
-    if (_initialized) {
+    if (_initStarted) {
       throw StateError('WindowManager.ensureInitialized() called twice.');
     }
+    // Set before the first await so an overlapping call hits the guard above.
+    _initStarted = true;
 
-    // Register Flutter API callback adapter BEFORE asking platform to initialize
-    // so events fired during init are not lost.
-    WindowManagerPlatform.instance.registerFlutterApi(_FlutterApiAdapter(this));
+    try {
+      // Register Flutter API callback adapter BEFORE asking platform to
+      // initialize so events fired during init are not lost.
+      WindowManagerPlatform.instance
+          .registerFlutterApi(_FlutterApiAdapter(this));
 
-    final pigeonSnap = await WindowManagerPlatform.instance.ensureInitialized();
-    final pigeonInfo = await WindowManagerPlatform.instance.getPlatformInfo();
+      final pigeonSnap =
+          await WindowManagerPlatform.instance.ensureInitialized();
+      // Apply the initial snapshot right away: anything native pushes while
+      // the calls below are pending is newer and must not be overwritten.
+      _snapshot._set(_convertSnapshot(pigeonSnap));
 
-    _platform = _convertPlatformInfo(pigeonInfo);
-    final snapshot = _convertSnapshot(pigeonSnap);
-    _snapshot._set(snapshot);
+      final pigeonInfo = await WindowManagerPlatform.instance.getPlatformInfo();
+      final pigeonDisplays =
+          await WindowManagerPlatform.instance.listDisplays();
 
-    // Fix C2: seed WindowDisplays._lastKnown with the initial display so the
-    // first onDisplaysChanged emission doesn't fire a phantom DisplayAddedEvent
-    // for the already-known display.
-    _displays.seedLastKnown([snapshot.currentDisplay]);
+      _platform = _convertPlatformInfo(pigeonInfo);
 
-    _initialized = true;
+      // Seed WindowDisplays with every connected display so the first
+      // onDisplaysChanged emission doesn't fire phantom DisplayAddedEvents for
+      // displays that were already there.
+      _displays.seedLastKnown(
+        pigeonDisplays.map(convertDisplayRaw).toList(growable: false),
+      );
+    } catch (_) {
+      // A failed attempt may be retried, as before.
+      _initStarted = false;
+      rethrow;
+    }
   }
 
   /// **Testing only.** Pulls a fresh snapshot from the native side and updates
@@ -415,6 +519,33 @@ class WindowManager {
 }
 
 // =========================================================================
+// ARGUMENT VALIDATION
+// =========================================================================
+
+/// Rejects values the native side cannot represent: NaN and infinity always,
+/// negative numbers when [nonNegative] is set (widths and heights).
+void _checkFinite(double value, String name, {bool nonNegative = false}) {
+  if (!value.isFinite) {
+    throw ArgumentError.value(value, name, 'must be finite');
+  }
+  if (nonNegative && value < 0) {
+    throw ArgumentError.value(value, name, 'must not be negative');
+  }
+}
+
+/// Largest extent sent to the native side for an unbounded maximum size. It
+/// stays well inside a 32-bit integer after DPI scaling.
+const double _unboundedMaxExtent = 10000000;
+
+/// Validates one axis of a maximum size, mapping positive infinity to
+/// [_unboundedMaxExtent] because native window APIs take finite integers.
+double _boundedMaxExtent(double value, String name) {
+  if (value == double.infinity) return _unboundedMaxExtent;
+  _checkFinite(value, name, nonNegative: true);
+  return value;
+}
+
+// =========================================================================
 // CONVERTERS (Pigeon POD → Dart rich types)
 // =========================================================================
 
@@ -475,33 +606,7 @@ WindowSnapshot _convertSnapshot(WindowSnapshotRaw p) {
         p.backgroundColorArgb == null ? null : Color(p.backgroundColorArgb!),
     hasShadow: p.hasShadow,
     preventClose: p.preventClose,
-    currentDisplay: _convertDisplay(p.currentDisplay),
-  );
-}
-
-Display _convertDisplay(DisplayRaw p) {
-  return Display(
-    id: DisplayId(p.id),
-    name: p.name,
-    bounds: Rect.fromLTWH(
-      p.bounds.x,
-      p.bounds.y,
-      p.bounds.width,
-      p.bounds.height,
-    ),
-    workArea: Rect.fromLTWH(
-      p.workArea.x,
-      p.workArea.y,
-      p.workArea.width,
-      p.workArea.height,
-    ),
-    physicalSize: (p.physicalWidthMm != null && p.physicalHeightMm != null)
-        ? Size(p.physicalWidthMm!, p.physicalHeightMm!)
-        : null,
-    dpi: p.dpi,
-    scaleFactor: p.scaleFactor,
-    isPrimary: p.isPrimary,
-    refreshRate: p.refreshRate,
+    currentDisplay: convertDisplayRaw(p.currentDisplay),
   );
 }
 
