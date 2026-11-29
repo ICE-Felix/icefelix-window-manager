@@ -202,6 +202,7 @@ final class WindowGroupHub {
       entry.showWhenReady = false
       entry.window?.makeKeyAndOrderFront(nil)
       entry.onShown?()
+      if let window = entry.window { windowDidShow(window) }
     }
     if let startResult = entry.startResult {
       entry.startResult = nil
@@ -413,19 +414,35 @@ final class WindowGroupHub {
         self.windowWillClose(entry)
       })
     // Fires when the window is shown or hidden: the moment to restore a
-    // docking that AppKit dropped, on either side of it.
+    // docking that AppKit dropped, on either side of it. It does not fire
+    // while the window stays occluded (screen locked, another Space), so
+    // `windowDidShow` covers explicit shows as well.
     entry.observers.append(
       center.addObserver(
         forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
       ) { [weak self, weak entry] _ in
         guard let self = self, let entry = entry else { return }
-        self.applyDocking(for: entry)
-        for (childId, parentId) in self.dockParent where parentId == entry.id {
-          if let child = self.entries[childId] {
-            self.applyDocking(for: child)
-          }
-        }
+        self.applyDockingAround(entry)
       })
+  }
+
+  /// Restores the docking of [entry] and of the windows docked to it.
+  private func applyDockingAround(_ entry: WindowEntry) {
+    applyDocking(for: entry)
+    for (childId, parentId) in dockParent where parentId == entry.id {
+      if let child = entries[childId] {
+        applyDocking(for: child)
+      }
+    }
+  }
+
+  /// Called after [window] was put on screen by `WindowManager.show()` or by
+  /// `create`, whether or not it is actually visible to the user right now.
+  func windowDidShow(_ window: NSWindow) {
+    guard let entry = entries.values.first(where: { $0.window === window }) else {
+      return
+    }
+    applyDockingAround(entry)
   }
 
   private func windowWillClose(_ entry: WindowEntry) {

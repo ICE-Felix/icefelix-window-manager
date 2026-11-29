@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'icefelix_window_manager'
-  s.version          = '0.6.0'
+  s.version          = '0.6.1'
   s.summary          = 'Cross-platform window management for Flutter desktop.'
   s.description      = <<-DESC
 Single Flutter plugin (macOS + Windows native) for desktop window

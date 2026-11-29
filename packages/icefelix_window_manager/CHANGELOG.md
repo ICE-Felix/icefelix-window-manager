@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1 - 2026-11-29 — Docking while windows are occluded
+
+### Fixed
+- **macOS:** a window attached with `windows.attach` while hidden now starts
+  following its parent as soon as it is shown, even when it is occluded at
+  that moment (screen locked, window on another Space). Until now the
+  docking waited for macOS to report the window as visible, which never
+  happens while it stays occluded, so the window was left behind when its
+  parent moved. The same applies to a docked window hidden and shown again.
+
 ## 0.6.0 - 2026-11-29 — Multiple windows on macOS
 
 ### Added

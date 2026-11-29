@@ -434,6 +434,7 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   func show() throws {
     let w = try requireWindow()
     w.makeKeyAndOrderFront(nil)
+    WindowGroupHub.shared.windowDidShow(w)
     scheduleSnapshotEmit()
   }
 
