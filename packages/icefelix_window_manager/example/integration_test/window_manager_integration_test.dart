@@ -31,8 +31,7 @@ void main() {
     if (defaultTargetPlatform == TargetPlatform.linux) {
       await WindowManager.instance.setTitle('_probe_');
       await WindowManager.instance.refreshSnapshot();
-      hasRealWindow =
-          WindowManager.instance.snapshot.value.title == '_probe_';
+      hasRealWindow = WindowManager.instance.snapshot.value.title == '_probe_';
       if (!hasRealWindow) {
         debugPrint('No real GtkWindow detected (flutter test headless). '
             'GTK-dependent tests will be skipped.');
@@ -199,7 +198,8 @@ void main() {
   testWidgets('linux wayland: snapshot.bounds.position is null',
       (tester) async {
     if (WindowManager.instance.platform.target != TargetPlatform.linux) return;
-    if (WindowManager.instance.platform.displayServer != DisplayServer.wayland) {
+    if (WindowManager.instance.platform.displayServer !=
+        DisplayServer.wayland) {
       return;
     }
     final snap = WindowManager.instance.snapshot.value;
@@ -223,7 +223,8 @@ void main() {
 
   testWidgets('linux wayland: setPosition is silently no-op', (tester) async {
     if (WindowManager.instance.platform.target != TargetPlatform.linux) return;
-    if (WindowManager.instance.platform.displayServer != DisplayServer.wayland) {
+    if (WindowManager.instance.platform.displayServer !=
+        DisplayServer.wayland) {
       return;
     }
     await WindowManager.instance.setPosition(const Offset(100, 100));
