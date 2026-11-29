@@ -5,6 +5,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:icefelix_window_manager/icefelix_window_manager.dart';
 
+import 'secondary_window.dart';
+
+/// Entrypoint of the windows opened with "Open docked window". It has to be
+/// declared in this file: macOS looks entrypoints up only in the library
+/// that holds `main`.
+@pragma('vm:entry-point')
+Future<void> secondaryWindowMain() => runSecondaryWindow();
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await WindowManager.instance.ensureInitialized();
@@ -408,6 +416,13 @@ class _TestbedHomeState extends State<TestbedHome> {
                     () => WindowManager.instance.destroy(),
                   ),
                 ]),
+                _section('Multiple windows', [
+                  _btn('Open docked window', _openDockedWindow),
+                  _btn('List windows', () async {
+                    final ids = await WindowManager.instance.windows.list();
+                    _appendLog('windows: ${ids.map((id) => id.value)}');
+                  }),
+                ]),
                 _section('Multi-monitor', [
                   _btn('Refresh list', _refreshDisplays),
                   for (final d in _displays)
@@ -474,6 +489,26 @@ class _TestbedHomeState extends State<TestbedHome> {
         ],
       ),
     );
+  }
+
+  /// Opens a second window right under this one and docks it, so dragging
+  /// this window drags both.
+  Future<void> _openDockedWindow() async {
+    final wm = WindowManager.instance;
+    final bounds = wm.snapshot.value.bounds;
+    final position = bounds.position;
+    final id = await wm.windows.create(
+      entrypoint: 'secondaryWindowMain',
+      arguments: 'docked',
+      bounds: WindowBounds(
+        position: position == null
+            ? null
+            : Offset(position.dx, position.dy + bounds.size.height),
+        size: Size(bounds.size.width, 200),
+      ),
+    );
+    await wm.windows.attach(id);
+    _appendLog('opened and docked window ${id.value}');
   }
 
   Widget _btn(String label, Future<void> Function() onTap) => ElevatedButton(

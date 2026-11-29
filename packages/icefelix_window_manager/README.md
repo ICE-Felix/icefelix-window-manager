@@ -11,7 +11,7 @@ Cross-platform window management for Flutter desktop apps. Control your app's ow
 
 | Platform | Status |
 |----------|--------|
-| macOS 10.15+ | ✅ Shipping |
+| macOS 10.15+ | ✅ Shipping, including multiple windows (v0.6.0) |
 | Windows 10+ | ✅ Shipping |
 | Linux (X11 + Wayland) | ✅ Shipping (v0.4.0) |
 
@@ -48,6 +48,10 @@ await WindowManager.instance.setSize(const Size(1024, 768));
 await WindowManager.instance.center();
 await WindowManager.instance.setAlwaysOnTop(true);
 
+// Multiple windows (macOS) — see the section below
+final second = await WindowManager.instance.windows.create(entrypoint: 'secondMain');
+await WindowManager.instance.windows.attach(second);
+
 // Multi-monitor
 final displays = await WindowManager.instance.displays.list();
 await WindowManager.instance.moveToDisplay(displays.last.id);
@@ -63,6 +67,81 @@ WindowManager.instance.events.listen((event) {
   }
 });
 ```
+
+## Multiple windows (macOS)
+
+Open more windows, let them talk to each other, and dock them so they move
+together. Available on **macOS only**; on Windows and Linux
+`WindowManager.instance.windows.isSupported` is `false` and `create` throws
+`UnsupportedError`.
+
+Every window runs its own Flutter engine, so windows share no memory. Each
+one starts at its own entrypoint and then uses the regular `WindowManager`
+API to control itself.
+
+```dart
+// main.dart — entrypoints must be declared in the same file as `main`.
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await WindowManager.instance.ensureInitialized();
+  runApp(const PlayerApp());
+}
+
+@pragma('vm:entry-point')
+Future<void> playlistMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await WindowManager.instance.ensureInitialized();
+  await WindowManager.instance.setFrameless(true);
+  await WindowManager.instance.show();
+  runApp(const PlaylistApp());
+}
+```
+
+```dart
+final windows = WindowManager.instance.windows;
+
+// Open a window under this one, hidden until it has styled itself.
+final playlist = await windows.create(
+  entrypoint: 'playlistMain',
+  arguments: 'compact',
+  bounds: const WindowBounds(position: Offset(100, 400), size: Size(275, 116)),
+  visible: false,
+);
+
+// Dock it: dragging this window now drags the playlist too.
+await windows.attach(playlist);
+
+// Talk to it. Payloads are standard-codec values (maps, lists, strings…).
+await windows.send(playlist, {'track': 3});
+windows.messages.listen((message) => print('${message.from}: ${message.data}'));
+
+// Follow windows opening and closing.
+windows.changes.listen((ids) => print('open windows: $ids'));
+```
+
+Things to know:
+
+- **Plugins in the new windows.** A new engine starts with only this plugin
+  registered. To use your other plugins there, add this once to
+  `macos/Runner/MainFlutterWindow.swift`:
+
+  ```swift
+  import icefelix_window_manager
+
+  // in awakeFromNib, after RegisterGeneratedPlugins(registry: flutterViewController)
+  IcefelixWindowManagerPlugin.onWindowCreated = { controller in
+    RegisterGeneratedPlugins(registry: controller)
+  }
+  ```
+
+- **Cost.** Each additional window costs one Flutter engine; a nearly empty
+  second window measured about 45 MB in a release build.
+- **State.** Keep shared state in one window (usually the first) and have the
+  others send it commands.
+- **Lifetime.** Windows created with `create` close when the last window the
+  app created itself closes.
+- **`create` waits** until the new window has called `ensureInitialized()`,
+  and fails with `window_start_failed` after 10 seconds if it never does.
 
 ## Showcase: polygon-shaped windows
 

@@ -7,6 +7,21 @@ import FlutterMacOS
 /// implementation, and constructs a `WindowFlutterApi` caller so the native
 /// layer can push snapshot/displays/close-request events back into Dart.
 public class IcefelixWindowManagerPlugin: NSObject, FlutterPlugin {
+  /// Called on the main thread for every window created through
+  /// `WindowManager.instance.windows.create`, before its Dart code can reach
+  /// any plugin. Each window runs its own Flutter engine, so plugins have to
+  /// be registered again for it. Set this once, typically in
+  /// `MainFlutterWindow.awakeFromNib`:
+  ///
+  /// ```swift
+  /// IcefelixWindowManagerPlugin.onWindowCreated = { controller in
+  ///   RegisterGeneratedPlugins(registry: controller)
+  /// }
+  /// ```
+  ///
+  /// When unset, only this plugin is available in the new windows.
+  public static var onWindowCreated: ((FlutterViewController) -> Void)?
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let messenger = registrar.messenger
     let api = WindowHostApiImpl(registrar: registrar)
@@ -16,6 +31,10 @@ public class IcefelixWindowManagerPlugin: NSObject, FlutterPlugin {
     // installs the corresponding handler via WindowFlutterApi.setUp().
     let flutterApi = WindowFlutterApi(binaryMessenger: messenger)
     api.setFlutterApi(flutterApi)
+
+    WindowGroupHub.shared.register(registrar: registrar) { [weak api] in
+      api?.stopObserving()
+    }
   }
 }
 
@@ -136,6 +155,19 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   /// the plugin's `register(with:)` after `WindowHostApiSetup.setUp`.
   func setFlutterApi(_ api: WindowFlutterApi) {
     self.flutterApi = api
+  }
+
+  /// Stops pushing events to Dart. Called when a window created through
+  /// `WindowGroup.create` closes, just before its engine shuts down: later
+  /// AppKit notifications for that window must not reach the dead engine.
+  func stopObserving() {
+    notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    notificationObservers = []
+    snapshotEmitWorkItem?.cancel()
+    snapshotEmitWorkItem = nil
+    closeRequestTimeout?.cancel()
+    closeRequestTimeout = nil
+    flutterApi = nil
   }
 
   deinit {

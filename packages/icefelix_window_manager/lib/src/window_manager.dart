@@ -12,6 +12,7 @@ import 'resize_direction.dart';
 import 'title_bar_style.dart';
 import 'window_displays.dart';
 import 'window_event.dart';
+import 'window_group.dart';
 import 'window_manager_platform.dart';
 import 'window_platform.dart';
 import 'window_snapshot.dart';
@@ -48,6 +49,7 @@ class WindowManager {
   final StreamController<WindowEvent> _events =
       StreamController<WindowEvent>.broadcast(sync: true);
   late final WindowDisplays _displays = createWindowDisplays();
+  late final WindowGroup _windows = createWindowGroup();
   bool _closeRequestBlocked = false;
 
   /// Reactive snapshot of all window state.
@@ -72,6 +74,10 @@ class WindowManager {
 
   /// Multi-monitor sub-namespace.
   WindowDisplays get displays => _displays;
+
+  /// Multi-window sub-namespace: open more windows, message them and dock
+  /// them together. Usable after [ensureInitialized] completes.
+  WindowGroup get windows => _windows;
 
   /// All window-related events. **Broadcast stream** — multiple listeners OK.
   /// Listeners should cancel subscriptions in widget `dispose()` to avoid leaks.
@@ -410,6 +416,10 @@ class WindowManager {
       _displays.seedLastKnown(
         pigeonDisplays.map(convertDisplayRaw).toList(growable: false),
       );
+
+      // Last: completing this tells the native side that this window is
+      // ready, which is what `windows.create` in another window waits for.
+      await _windows.initialize();
     } catch (_) {
       // A failed attempt may be retried, as before.
       _initStarted = false;
@@ -432,6 +442,7 @@ class WindowManager {
     _instance._snapshot.dispose();
     _instance._events.close();
     _instance._displays.dispose();
+    _instance._windows.dispose();
     _instance = WindowManager._();
   }
 
