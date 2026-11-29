@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.1 - 2026-11-29 — Maintenance: bug fixes from a code and security review
+
+### Fixed
+- `setBounds(display:)` now positions the window relative to that display's
+  origin, as documented. An unknown display id throws
+  `PlatformException(code: 'display_not_found')`.
+- The first display notification no longer reports already connected monitors
+  as added: `ensureInitialized` seeds every connected display.
+- `ensureInitialized` no longer overwrites a snapshot pushed by the native side
+  while it is still running, and a second overlapping call throws `StateError`.
+- **macOS:** `close()` works on frameless and non-closable windows.
+- **macOS:** `setSize`, `setBounds` and drag-resize clamp to the minimum and
+  maximum size.
+- **macOS:** a close request is allowed when Dart does not answer within 5 s,
+  matching Windows.
+- **macOS:** a hidden window reports `hidden` instead of `maximized`, and
+  `hide()`/`show()` push a snapshot.
+- **macOS:** no crash when no screen is attached.
+- **macOS:** `startResize` does nothing when no mouse button is pressed.
+- The podspec version follows the package version again.
+- pub.dev score back to 160/160: formatting of the example integration tests
+  and self-contained analysis options.
+
+### Changed
+- Geometry arguments are validated before they reach native code: NaN,
+  infinite or negative sizes and non-finite positions, opacity and shape points
+  throw `ArgumentError`. An infinite maximum size is still accepted and leaves
+  that axis unbounded.
+- `ensureInitialized` also loads the display list; it fails if that call fails.
+- `setIcon` documentation states that the path must come from a trusted source.
+
+### Known issues
+- Linux and Windows fixes found in the same review (registrar lifetime, min/max
+  hints and refresh rate on Linux; `destroy()` during a pending close request
+  and mixed-DPI coordinates on Windows) are tracked for a later release.
+
 ## 0.5.0 - 2026-06-08 — Swift Package Manager support (pub.dev 160/160)
 
 ### Added
