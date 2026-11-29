@@ -152,6 +152,11 @@ Things to know:
 - **Messages** sent to a window that is not listening yet are kept, up to the
   most recent 1000.
 
+For a complete app built on this API, see
+[Felix Deck](https://github.com/ICE-Felix/felix-deck): an audio player whose
+player, equalizer and playlist are three separate windows that dock
+magnetically, move as one unit and exchange state through messages.
+
 ## Showcase: polygon-shaped windows
 
 `setShape` lets the OS window itself be non-rectangular — pixels outside
