@@ -57,6 +57,18 @@ extension NSWindow {
       display: display
     )
   }
+
+  /// Clamps a frame size to this window's `minSize` / `maxSize`. Both are
+  /// frame-based (see `setMinSize` / `setMaxSize`), so no content-rect
+  /// conversion is needed. `floor` is an extra lower bound for callers that
+  /// want a sanity minimum when no explicit constraint is set. When the two
+  /// bounds conflict, the minimum wins.
+  func clampedFrameSize(_ size: NSSize, floor: CGFloat = 0) -> NSSize {
+    return NSSize(
+      width: max(min(size.width, maxSize.width), minSize.width, floor),
+      height: max(min(size.height, maxSize.height), minSize.height, floor)
+    )
+  }
 }
 
 /// Real WindowHostApi implementation backed by NSWindow + AppKit.
@@ -106,6 +118,14 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   private var customDelegate: ForwardingWindowDelegate?
   private weak var originalDelegate: NSWindowDelegate?
 
+  /// Schema contract (WindowFlutterApi.onCloseRequest): default-allow when
+  /// Dart does not answer in time. Must match the other platforms.
+  private static let closeRequestTimeoutMs = 5000
+
+  /// Timeout of the close request currently awaiting Dart's verdict; nil when
+  /// none is pending. Only touched on the main thread.
+  private var closeRequestTimeout: DispatchWorkItem?
+
   init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
     super.init()
@@ -120,6 +140,7 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   deinit {
     notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
     snapshotEmitWorkItem?.cancel()
+    closeRequestTimeout?.cancel()
     if let m = activeResizeMonitor {
       NSEvent.removeMonitor(m)
     }
@@ -156,7 +177,7 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
       installNotificationObservers(window: w)
       installWindowDelegate(window: w)
     }
-    return buildSnapshot(window: w)
+    return try buildSnapshot(window: w)
   }
 
   func getPlatformInfo() throws -> PlatformInfoRaw {
@@ -189,7 +210,10 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
     // displays should invoke moveToDisplay() explicitly. Combining the two
     // in one call is a future polish item once we can validate that the
     // target display contains the requested rect.
-    let size = bounds.size
+    // setFrame(_:display:) does not apply minSize / maxSize by itself.
+    let size = w.clampedFrameSize(
+      NSSize(width: bounds.size.width, height: bounds.size.height)
+    )
     let currentFlutterFrame = w.frameInFlutterCoords()
     let pos = bounds.position
     let rect = NSRect(
@@ -206,11 +230,15 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
     // Preserve top-left in Flutter coords (NSWindow.setFrame anchors at
     // bottom-left, so naive size change visually shifts the window up/down).
     let current = w.frameInFlutterCoords()
+    // setFrame(_:display:) does not apply minSize / maxSize by itself.
+    let clamped = w.clampedFrameSize(
+      NSSize(width: size.width, height: size.height)
+    )
     let rect = NSRect(
       x: current.origin.x,
       y: current.origin.y,
-      width: size.width,
-      height: size.height
+      width: clamped.width,
+      height: clamped.height
     )
     w.setFrameFromFlutterCoords(rect)
   }
@@ -347,11 +375,14 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   func hide() throws {
     let w = try requireWindow()
     w.orderOut(nil)
+    // orderOut posts none of the observed notifications.
+    scheduleSnapshotEmit()
   }
 
   func show() throws {
     let w = try requireWindow()
     w.makeKeyAndOrderFront(nil)
+    scheduleSnapshotEmit()
   }
 
   func fullscreen() throws {
@@ -428,12 +459,26 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
       activeResizeMonitor = nil
     }
 
+    // The monitor below is only removed on `.leftMouseUp`. If the button was
+    // already released before this call arrived, that event will never come
+    // and the next unrelated drag would resize the window.
+    guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
+
     let startFrame = window.frame
     let startMouse = NSEvent.mouseLocation
-    // Frame-based minSize matches setMinSize() semantics; the 100px floor is
-    // a sanity safety net when no explicit constraint is set (minSize=(0,0)).
-    let minW: CGFloat = max(window.minSize.width, 100)
-    let minH: CGFloat = max(window.minSize.height, 100)
+    // Frame-based minSize / maxSize match setMinSize() / setMaxSize()
+    // semantics; the 100px floor is a sanity safety net when no explicit
+    // constraint is set (minSize=(0,0)).
+    let clampW: (CGFloat) -> CGFloat = { width in
+      window.clampedFrameSize(
+        NSSize(width: width, height: startFrame.size.height), floor: 100
+      ).width
+    }
+    let clampH: (CGFloat) -> CGFloat = { height in
+      window.clampedFrameSize(
+        NSSize(width: startFrame.size.width, height: height), floor: 100
+      ).height
+    }
 
     activeResizeMonitor = NSEvent.addLocalMonitorForEvents(
       matching: [.leftMouseDragged, .leftMouseUp]
@@ -455,35 +500,35 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
       var newFrame = startFrame
       switch direction {
       case .top:
-        newFrame.size.height = max(minH, startFrame.size.height + dy)
+        newFrame.size.height = clampH(startFrame.size.height + dy)
       case .bottom:
-        let newHeight = max(minH, startFrame.size.height - dy)
+        let newHeight = clampH(startFrame.size.height - dy)
         newFrame.size.height = newHeight
         newFrame.origin.y = startFrame.origin.y + (startFrame.size.height - newHeight)
       case .left:
-        let newWidth = max(minW, startFrame.size.width - dx)
+        let newWidth = clampW(startFrame.size.width - dx)
         newFrame.size.width = newWidth
         newFrame.origin.x = startFrame.origin.x + (startFrame.size.width - newWidth)
       case .right:
-        newFrame.size.width = max(minW, startFrame.size.width + dx)
+        newFrame.size.width = clampW(startFrame.size.width + dx)
       case .topLeft:
-        let newWidth = max(minW, startFrame.size.width - dx)
+        let newWidth = clampW(startFrame.size.width - dx)
         newFrame.size.width = newWidth
         newFrame.origin.x = startFrame.origin.x + (startFrame.size.width - newWidth)
-        newFrame.size.height = max(minH, startFrame.size.height + dy)
+        newFrame.size.height = clampH(startFrame.size.height + dy)
       case .topRight:
-        newFrame.size.width = max(minW, startFrame.size.width + dx)
-        newFrame.size.height = max(minH, startFrame.size.height + dy)
+        newFrame.size.width = clampW(startFrame.size.width + dx)
+        newFrame.size.height = clampH(startFrame.size.height + dy)
       case .bottomLeft:
-        let newWidth = max(minW, startFrame.size.width - dx)
+        let newWidth = clampW(startFrame.size.width - dx)
         newFrame.size.width = newWidth
         newFrame.origin.x = startFrame.origin.x + (startFrame.size.width - newWidth)
-        let newHeight = max(minH, startFrame.size.height - dy)
+        let newHeight = clampH(startFrame.size.height - dy)
         newFrame.size.height = newHeight
         newFrame.origin.y = startFrame.origin.y + (startFrame.size.height - newHeight)
       case .bottomRight:
-        newFrame.size.width = max(minW, startFrame.size.width + dx)
-        let newHeight = max(minH, startFrame.size.height - dy)
+        newFrame.size.width = clampW(startFrame.size.width + dx)
+        let newHeight = clampH(startFrame.size.height - dy)
         newFrame.size.height = newHeight
         newFrame.origin.y = startFrame.origin.y + (startFrame.size.height - newHeight)
       }
@@ -497,10 +542,14 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
 
   func close() throws {
     let w = try requireWindow()
-    // Goes through NSWindowDelegate.windowShouldClose:, which our
+    // Asks NSWindowDelegate.windowShouldClose:, which our
     // ForwardingWindowDelegate intercepts to honor preventCloseFlag and
     // emit FlutterApi.onCloseRequest before actually closing.
-    w.performClose(nil)
+    // Not performClose(_:): that only simulates a click on the close button,
+    // so it does nothing on frameless or non-closable windows.
+    if w.delegate?.windowShouldClose?(w) ?? true {
+      w.close()
+    }
   }
 
   func destroy() throws {
@@ -747,14 +796,17 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
 
   // ============ SNAPSHOT BUILDER (private helper) ============
 
-  private func buildSnapshot(window: NSWindow) -> WindowSnapshotRaw {
+  private func buildSnapshot(window: NSWindow) throws -> WindowSnapshotRaw {
     let frame = window.frameInFlutterCoords()
-    // Force-unwrap is safe: NSScreen.main is nil only on a truly headless
-    // machine without any displays attached; not a realistic scenario for a
-    // Flutter desktop app, and requireWindow() would already have returned
-    // a window in such an environment only if one had been programmatically
-    // created off-screen — at which point a snapshot is undefined.
-    let screen = window.screen ?? NSScreen.main!
+    // No screen at all (headless, or every display unplugged): a snapshot is
+    // undefined, so fail the same way getCurrentDisplay() does.
+    guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+      throw PigeonError(
+        code: "no_screens",
+        message: "No NSScreens available",
+        details: nil
+      )
+    }
     return WindowSnapshotRaw(
       bounds: WindowBoundsRaw(
         position: OffsetRaw(dx: frame.origin.x, dy: frame.origin.y),
@@ -791,8 +843,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   private func currentWindowState(_ window: NSWindow) -> WindowStateRaw {
     if window.isMiniaturized { return .minimized }
     if window.styleMask.contains(.fullScreen) { return .fullscreen }
-    if window.isZoomed { return .maximized }
+    // Visibility first: a zoomed window that was ordered out is hidden.
     if !window.isVisible { return .hidden }
+    if window.isZoomed { return .maximized }
     return .normal
   }
 
@@ -902,7 +955,8 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
 
   private func emitSnapshotNow() {
     guard let w = window, let api = flutterApi else { return }
-    let snapshot = buildSnapshot(window: w)
+    // No screen attached: nothing meaningful to report, skip this emit.
+    guard let snapshot = try? buildSnapshot(window: w) else { return }
     api.onSnapshotChanged(snapshot: snapshot) { _ in /* ignore */ }
   }
 
@@ -977,20 +1031,38 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   ///    do nothing (window stays open)
   ///  - on Pigeon channel error, default to allow close (don't trap the user
   ///    in a window they can't dismiss)
+  ///  - if Dart does not answer within `closeRequestTimeoutMs`, allow the
+  ///    close (hung isolate); a reply arriving after that is ignored
   private func handleShouldClose() -> Bool {
     guard preventCloseFlag, let api = flutterApi else { return true }
-    api.onCloseRequest { [weak self] result in
+    // A request is already awaiting its verdict; that one decides.
+    if closeRequestTimeout != nil { return false }
+
+    let timeout = DispatchWorkItem { [weak self] in
       guard let self = self else { return }
-      switch result {
-      case .success(let allow):
-        if allow {
-          DispatchQueue.main.async { [weak self] in
-            self?.window?.close()
-          }
+      self.closeRequestTimeout = nil
+      self.window?.close()
+    }
+    closeRequestTimeout = timeout
+    DispatchQueue.main.asyncAfter(
+      deadline: .now() + .milliseconds(Self.closeRequestTimeoutMs),
+      execute: timeout
+    )
+
+    api.onCloseRequest { [weak self] result in
+      DispatchQueue.main.async {
+        // Identity check: nil or a newer request means the timeout already
+        // fired for this one, so a late reply must not close the window again.
+        guard let self = self, self.closeRequestTimeout === timeout else { return }
+        timeout.cancel()
+        self.closeRequestTimeout = nil
+        let allow: Bool
+        switch result {
+        case .success(let value): allow = value
+        case .failure: allow = true
         }
-      case .failure:
-        DispatchQueue.main.async { [weak self] in
-          self?.window?.close()
+        if allow {
+          self.window?.close()
         }
       }
     }

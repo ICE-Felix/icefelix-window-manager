@@ -181,6 +181,139 @@ void main() {
     );
   });
 
+  // ─── macOS-specific tests ───────────────────────────────────────────────
+
+  /// Polls the snapshot WITHOUT calling refreshSnapshot(), so it is only
+  /// satisfied by a native → Dart push (FlutterApi.onSnapshotChanged).
+  Future<void> waitForPushedSnapshot(
+    bool Function(WindowSnapshot) predicate, {
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (predicate(WindowManager.instance.snapshot.value)) return;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    fail(
+      'No pushed snapshot satisfied the predicate within $timeout. '
+      'Final snapshot: ${WindowManager.instance.snapshot.value}',
+    );
+  }
+
+  testWidgets('macos: setMaxSize clamps subsequent setSize in frame coords', (
+    tester,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return;
+    await WindowManager.instance.setMinSize(null);
+    await WindowManager.instance.setMaxSize(const Size(800, 600));
+    await WindowManager.instance.setSize(const Size(2000, 2000));
+    try {
+      await waitForSnapshot(
+        (s) => s.bounds.size.width <= 800 && s.bounds.size.height <= 600,
+      );
+    } finally {
+      await WindowManager.instance.setMaxSize(null);
+      await WindowManager.instance.setSize(const Size(900, 700));
+    }
+  });
+
+  // Skipped: the example Runner's AppDelegate returns true from
+  // applicationShouldTerminateAfterLastWindowClosed, so AppKit quits the app
+  // as soon as hide() orders out its only window and the whole run aborts
+  // ("did not complete"). Enable once the test host survives a hidden window.
+  testWidgets('macos: hide() after maximize() reports hidden and pushes it', (
+    tester,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return;
+    await WindowManager.instance.maximize();
+    await waitForSnapshot((s) => s.state == WindowState.maximized);
+    await WindowManager.instance.hide();
+    try {
+      await waitForPushedSnapshot((s) => s.state == WindowState.hidden);
+      await waitForSnapshot((s) => s.state == WindowState.hidden);
+    } finally {
+      await WindowManager.instance.show();
+      await waitForPushedSnapshot((s) => s.state != WindowState.hidden);
+      await WindowManager.instance.unmaximize();
+      await waitForSnapshot((s) => s.state == WindowState.normal);
+    }
+  }, skip: true);
+
+  testWidgets('macos: setBackgroundColor round-trips through the snapshot', (
+    tester,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return;
+    await WindowManager.instance.refreshSnapshot();
+    final original = WindowManager.instance.snapshot.value.backgroundColor;
+    await WindowManager.instance.setBackgroundColor(const Color(0xFF808080));
+    try {
+      await WindowManager.instance.refreshSnapshot();
+      expect(
+        WindowManager.instance.snapshot.value.backgroundColor?.toARGB32(),
+        0xFF808080,
+      );
+    } finally {
+      if (original != null) {
+        await WindowManager.instance.setBackgroundColor(original);
+      }
+    }
+  });
+
+  testWidgets('macos: startResize without a pressed button is a no-op', (
+    tester,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return;
+    await WindowManager.instance.setSize(const Size(900, 700));
+    await waitForSnapshot(
+      (s) => s.bounds.size.width == 900 && s.bounds.size.height == 700,
+    );
+    await WindowManager.instance.startResize(ResizeDirection.bottomRight);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await WindowManager.instance.refreshSnapshot();
+    expect(
+      WindowManager.instance.snapshot.value.bounds.size,
+      const Size(900, 700),
+    );
+    await WindowManager.instance.setSize(const Size(880, 660));
+    await waitForSnapshot(
+      (s) => s.bounds.size.width == 880 && s.bounds.size.height == 660,
+    );
+  });
+
+  testWidgets('macos: close() on a frameless window emits a close request', (
+    tester,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return;
+    var closeRequests = 0;
+    final sub = WindowManager.instance.events.listen((event) {
+      if (event is WindowCloseRequestEvent) {
+        closeRequests++;
+        event.preventDefault();
+      }
+    });
+    await WindowManager.instance.setPreventClose(true);
+    await WindowManager.instance.setFrameless(true);
+    try {
+      await WindowManager.instance.close();
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (closeRequests == 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(closeRequests, 1, reason: 'close() must ask Dart before closing');
+      // preventDefault() denied the close, so the window must still be there.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await WindowManager.instance.refreshSnapshot();
+      final snap = WindowManager.instance.snapshot.value;
+      expect(snap.state, isNot(WindowState.hidden));
+      expect(snap.frameless, isTrue);
+    } finally {
+      await WindowManager.instance.setFrameless(false);
+      await WindowManager.instance.setPreventClose(false);
+      await sub.cancel();
+    }
+    await waitForSnapshot((s) => !s.frameless && !s.preventClose);
+  });
+
   // ─── Linux-specific tests ───────────────────────────────────────────────
 
   testWidgets('linux x11: snapshot.bounds.position is non-null',
