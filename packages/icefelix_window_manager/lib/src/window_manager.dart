@@ -375,6 +375,10 @@ class WindowManager {
   ///
   /// Throws [UnsupportedError] if called on Android, iOS, Web, or Fuchsia.
   /// Throws [StateError] if called twice.
+  /// Fails with the platform's error if the initial snapshot, the platform
+  /// info or the display list cannot be read (for example
+  /// `PlatformException(code: 'no_screens')` on macOS with no screen attached).
+  /// A failed call can be retried.
   Future<void> ensureInitialized() async {
     if (_initStarted) {
       throw StateError('WindowManager.ensureInitialized() called twice.');

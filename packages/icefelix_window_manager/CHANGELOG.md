@@ -3,9 +3,6 @@
 ## 0.5.1 - 2026-11-29 — Maintenance: bug fixes from a code and security review
 
 ### Fixed
-- `setBounds(display:)` now positions the window relative to that display's
-  origin, as documented. An unknown display id throws
-  `PlatformException(code: 'display_not_found')`.
 - The first display notification no longer reports already connected monitors
   as added: `ensureInitialized` seeds every connected display.
 - `ensureInitialized` no longer overwrites a snapshot pushed by the native side
@@ -13,23 +10,33 @@
 - **macOS:** `close()` works on frameless and non-closable windows.
 - **macOS:** `setSize`, `setBounds` and drag-resize clamp to the minimum and
   maximum size.
-- **macOS:** a close request is allowed when Dart does not answer within 5 s,
-  matching Windows.
+- **macOS:** a close request is allowed when Dart does not answer within 5 s
+  (a listener that never completes), matching Windows.
 - **macOS:** a hidden window reports `hidden` instead of `maximized`, and
   `hide()`/`show()` push a snapshot.
-- **macOS:** no crash when no screen is attached.
+- **macOS:** no crash when no screen is attached; reading the snapshot fails
+  with `PlatformException(code: 'no_screens')` instead.
 - **macOS:** `startResize` does nothing when no mouse button is pressed.
 - The podspec version follows the package version again.
-- pub.dev score back to 160/160: formatting of the example integration tests
+- `pana` reports 160/160 again: formatting of the example integration tests
   and self-contained analysis options.
 
 ### Changed
+- **`setBounds(display:)` now does what its documentation says:** when both a
+  position and a display are given, the position is relative to that display's
+  origin, and an unknown display id throws
+  `PlatformException(code: 'display_not_found')`. Until now the display was
+  ignored on every platform and the position was treated as global. If you
+  pass global coordinates together with `display:`, drop the `display:`
+  argument. With a size only, the display is still ignored.
 - Geometry arguments are validated before they reach native code: NaN,
   infinite or negative sizes and non-finite positions, opacity and shape points
   throw `ArgumentError`. An infinite maximum size is still accepted and leaves
   that axis unbounded.
 - `ensureInitialized` also loads the display list; it fails if that call fails.
-- `setIcon` documentation states that the path must come from a trusted source.
+- Documentation: `setIcon` must be given a path from a trusted source and sets
+  the Dock icon on macOS; `WindowSnapshot.alwaysOnTop` is the last value set
+  through this API on Windows and Linux.
 
 ### Known issues
 - Linux and Windows fixes found in the same review (registrar lifetime, min/max

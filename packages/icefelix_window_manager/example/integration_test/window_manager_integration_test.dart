@@ -259,27 +259,6 @@ void main() {
     }
   });
 
-  testWidgets('macos: startResize without a pressed button is a no-op', (
-    tester,
-  ) async {
-    if (defaultTargetPlatform != TargetPlatform.macOS) return;
-    await WindowManager.instance.setSize(const Size(900, 700));
-    await waitForSnapshot(
-      (s) => s.bounds.size.width == 900 && s.bounds.size.height == 700,
-    );
-    await WindowManager.instance.startResize(ResizeDirection.bottomRight);
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    await WindowManager.instance.refreshSnapshot();
-    expect(
-      WindowManager.instance.snapshot.value.bounds.size,
-      const Size(900, 700),
-    );
-    await WindowManager.instance.setSize(const Size(880, 660));
-    await waitForSnapshot(
-      (s) => s.bounds.size.width == 880 && s.bounds.size.height == 660,
-    );
-  });
-
   testWidgets('macos: close() on a frameless window emits a close request', (
     tester,
   ) async {

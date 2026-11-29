@@ -61,12 +61,13 @@ extension NSWindow {
   /// Clamps a frame size to this window's `minSize` / `maxSize`. Both are
   /// frame-based (see `setMinSize` / `setMaxSize`), so no content-rect
   /// conversion is needed. `floor` is an extra lower bound for callers that
-  /// want a sanity minimum when no explicit constraint is set. When the two
-  /// bounds conflict, the minimum wins.
+  /// want a sanity minimum when no explicit constraint is set; an explicit
+  /// maximum below it still applies. When `minSize` and `maxSize` conflict,
+  /// the minimum wins.
   func clampedFrameSize(_ size: NSSize, floor: CGFloat = 0) -> NSSize {
     return NSSize(
-      width: max(min(size.width, maxSize.width), minSize.width, floor),
-      height: max(min(size.height, maxSize.height), minSize.height, floor)
+      width: max(min(max(size.width, floor), maxSize.width), minSize.width),
+      height: max(min(max(size.height, floor), maxSize.height), minSize.height)
     )
   }
 }
@@ -1032,7 +1033,9 @@ class WindowHostApiImpl: NSObject, WindowHostApi {
   ///  - on Pigeon channel error, default to allow close (don't trap the user
   ///    in a window they can't dismiss)
   ///  - if Dart does not answer within `closeRequestTimeoutMs`, allow the
-  ///    close (hung isolate); a reply arriving after that is ignored
+  ///    close (a listener that never completes, a lost reply); a reply
+  ///    arriving after that is ignored. The timer runs on the main queue, so
+  ///    it cannot fire while the main thread itself is blocked.
   private func handleShouldClose() -> Bool {
     guard preventCloseFlag, let api = flutterApi else { return true }
     // A request is already awaiting its verdict; that one decides.
