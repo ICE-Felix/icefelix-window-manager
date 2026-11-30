@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2 - 2026-11-30 — Documentation
+
+### Documentation
+- The multi-window section of the README links to
+  [Felix Deck](https://github.com/ICE-Felix/felix-deck), a complete app built
+  on the multi-window API. No code changes.
+
 ## 0.6.1 - 2026-11-29 — Docking while windows are occluded
 
 ### Fixed
